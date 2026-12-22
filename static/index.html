@@ -32,6 +32,20 @@ textarea{width:100%;height:100%;border:0;outline:0;resize:none;background:var(--
 #bar{display:flex;gap:.5rem;padding:.5rem;border-top:1px solid var(--bd);background:var(--card);align-items:center}
 #bar .t{flex:1;min-width:0;color:var(--mut);font-size:.85rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #msg{position:fixed;left:.5rem;right:.5rem;bottom:4.5rem;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:.7rem;display:none}
+#ed{position:relative;height:100%;background:var(--bg)}
+#ed pre,#ed textarea{position:absolute;inset:0;margin:0;padding:.75rem;font:13px/1.45 ui-monospace,Menlo,monospace;tab-size:4;white-space:pre;border:0;outline:0;resize:none}
+#ed pre{overflow:hidden;padding-bottom:calc(.75rem + 24px);padding-right:calc(.75rem + 24px);background:var(--bg)}
+#ed textarea{width:100%;height:100%;overflow:auto;background:transparent;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--fg)}
+#bar button.s{padding:.55rem .65rem;min-width:44px}
+.modal{position:fixed;inset:0;background:#0009;display:flex;align-items:center;justify-content:center;padding:1rem;z-index:9}
+.modal>div{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:1rem;width:100%;max-width:36rem;max-height:90%;overflow:auto;display:flex;flex-direction:column;gap:.7rem}
+.modal textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:.6rem;font:14px ui-monospace,monospace;margin-top:.5rem}
+.modal pre{padding:0;white-space:pre-wrap;word-break:break-all}
+.row.sec{background:var(--card);cursor:default}.row.sec button{margin-left:auto}
+.hb{display:flex;align-items:center;gap:.6rem;padding:.3rem .75rem;background:#2f81f71a;color:var(--acc);font:12px ui-monospace,monospace}.hb button{margin-left:auto;min-height:36px;padding:.3rem .7rem}
+.tools{display:flex;gap:.5rem;padding:.5rem;border-bottom:1px solid var(--bd)}
+.tools button{flex:1}
+.tools select{flex:1;min-width:0;font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:.55rem;min-height:44px}
 .empty{padding:2rem;text-align:center;color:var(--mut)}
 @media (prefers-color-scheme:light){:root{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bd:#d0d7de;--card:#f6f8fa;--add:#aceebb88;--del:#ffcecb88}}
 </style></head><body>
@@ -39,7 +53,8 @@ textarea{width:100%;height:100%;border:0;outline:0;resize:none;background:var(--
 <nav><button id="tFiles" class="on">Files</button><button id="tChanges">Changes</button><button id="tLog">History</button></nav>
 <div id="crumb"></div>
 <main id="main"></main>
-<div id="bar" hidden><span class="t" id="bt"></span><button id="bBack">← Back</button><button id="bEdit">Edit</button><button id="bSave" class="p" hidden>Save</button></div>
+<div id="bar" hidden><span class="t" id="bt"></span><button id="bPrev" class="s" title="previous file">‹</button><button id="bNext" class="s" title="next file">›</button><button id="bDl" class="s" title="download">⬇</button><button id="bBack">← Back</button><button id="bEdit">Edit</button><button id="bSave" class="p" hidden>Save</button></div>
+<input type="file" id="fi" multiple hidden>
 <div id="msg"></div>
 <script src="static/hljs.js"></script>
 <script src="static/lang-rust.js"></script><script src="static/lang-nix.js"></script><script src="static/lang-dockerfile.js"></script>
@@ -53,7 +68,18 @@ async function api(p,opt){const r=await fetch('api/'+p,opt);let j;try{j=await r.
   if(!r.ok)throw new Error(j.error||r.statusText);return j}
 const qs=o=>new URLSearchParams(o).toString();
 const lang=n=>{const l=n.toLowerCase();return l==='dockerfile'?'dockerfile':EXT[l.split('.').pop()]};
-function bar(show,title){$('bar').hidden=!show;$('bt').textContent=title||''}
+function bar(show,title){$('bar').hidden=!show;$('bt').textContent=title||'';$('bDl').hidden=!(show&&S.file);if(!show)setNav(0,0)}
+const dirty=()=>S.edit&&$('ta')&&$('ta').value!==S.orig;
+function setNav(len,idx,go){S.ni=idx;S.ngo=go;$('bPrev').hidden=$('bNext').hidden=len<2;$('bPrev').disabled=idx<=0;$('bNext').disabled=idx>=len-1}
+function nav(d){if(dirty()&&!confirm('Discard unsaved changes?'))return;S.ngo(S.ni+d)}
+$('bPrev').onclick=()=>nav(-1);$('bNext').onclick=()=>nav(1);
+$('bDl').onclick=()=>{const a=document.createElement('a');a.href='api/download?'+qs({path:P(S.file)});a.download='';document.body.append(a);a.click();a.remove()};
+const upOne=(f,ow)=>api('upload?'+qs({path:P(S.dir),name:f.name,overwrite:ow}),{method:'PUT',body:f});
+$('fi').onchange=async e=>{const fl=[...e.target.files];e.target.value='';let n=0;
+  try{for(const f of fl){toast('Uploading '+f.name+'…',60000);
+    try{await upOne(f,'');n++}catch(x){if(x.message!=='exists')throw x;if(confirm(f.name+' exists. Overwrite?')){await upOne(f,'1');n++}}}
+    toast(n+' file(s) uploaded ✓',2500)}catch(x){toast('Upload failed: '+x.message,6000)}
+  if(S.tab==='files'&&!S.file)files()};
 function tab(t){S.tab=t;S.file=null;S.edit=false;for(const [k,id] of [['files','tFiles'],['changes','tChanges'],['log','tLog']])$(id).classList.toggle('on',k===t);render()}
 function render(){ if(!S.proj)return; ({files:files,changes:changes,log:log})[S.tab]() }
 function crumb(){const parts=S.dir?S.dir.split('/'):[];let h=`<a data-d="">${esc(S.proj)}</a>`,acc='';
@@ -64,51 +90,141 @@ async function files(){
   if(S.file)return openFile(S.file);
   bar(false);crumb();main.innerHTML='<div class="empty">…</div>';
   try{const t=await api('tree?'+qs({path:P(S.dir)}));
-    main.innerHTML=t.length?'':'<div class="empty">empty</div>';
+    main.innerHTML='<div class="tools"><button id="bUp">⬆ Upload</button><button id="bDir">⬇ Folder (zip)</button></div>'+(t.length?'':'<div class="empty">empty</div>');
+    $('bUp').onclick=()=>$('fi').click();
+    $('bDir').onclick=()=>{const a=document.createElement('a');a.href='api/download?'+qs({path:P(S.dir)});a.download='';document.body.append(a);a.click();a.remove()};
     for(const e of t){const r=document.createElement('div');r.className='row';r.textContent=(e.dir?'📁 ':'📄 ')+e.name;
       r.onclick=()=>{const p=(S.dir?S.dir+'/':'')+e.name;if(e.dir){S.dir=p;files()}else openFile(p)};main.append(r)}
   }catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
 async function openFile(p){
   S.file=p;S.edit=false;$('crumb').textContent=S.proj+'/'+p;$('bBack').onclick=()=>{S.file=null;files()};
   try{const f=await api('file?'+qs({path:P(p)}));
-    if(f.binary){main.innerHTML=`<div class="empty">${f.reason} file (${f.size} bytes)</div>`;bar(true,p);setEdit(false,true);return}
+    if(f.binary){main.innerHTML=`<div class="empty">${f.reason} file (${f.size} bytes)</div>`;bar(true,p);setEdit(false,true);await fileNav(p);return}
     S.mtime=f.mtime;S.orig=f.text;showView(f.text);bar(true,p);setEdit(false)
-  }catch(e){toast(e.message)}}
+  }catch(e){toast(e.message);return}
+  await fileNav(p)}
+async function fileNav(p){
+  const d=p.includes('/')?p.slice(0,p.lastIndexOf('/')):'';
+  try{if(S.navDir!==S.proj+'/'+d||!S.sibs.includes(p)){const t=await api('tree?'+qs({path:P(d)}));
+      S.sibs=t.filter(e=>!e.dir).map(e=>(d?d+'/':'')+e.name);S.navDir=S.proj+'/'+d}
+    if(S.file!==p)return;
+    setNav(S.sibs.length,S.sibs.indexOf(p),i=>openFile(S.sibs[i]))}catch{}}
+function hlRaw(text){const l=lang(S.file.split('/').pop());
+  if(text.length>300000)return esc(text);
+  try{return l&&hljs.getLanguage(l)?hljs.highlight(text,{language:l}).value:hljs.highlightAuto(text.slice(0,20000)).value}catch{return esc(text)}}
 function showView(text){
-  const l=lang(S.file.split('/').pop());let h;
-  try{h=l&&hljs.getLanguage(l)?hljs.highlight(text,{language:l}).value:hljs.highlightAuto(text.slice(0,20000)).value}catch{h=esc(text)}
+  const h=hlRaw(text);
   const lines=h.split('\n');// keep spans balanced across lines
   let open=[],out=[];for(const ln of lines){let pre=open.join('');let m;const re=/<span[^>]*>|<\/span>/g;const st=[...open];
     while((m=re.exec(ln))){m[0][1]==='/'?st.pop():st.push(m[0])}
     out.push(`<span class="l">${pre}${ln}${'</span>'.repeat(st.length)}</span>`.replace(/<\/span><\/span>$/,'</span></span>'));open=st}
   main.innerHTML=`<pre class="ln hljs"><code>${out.join('')}</code></pre>`}
 function setEdit(on,hide){S.edit=on;$('bEdit').hidden=!!hide||on;$('bSave').hidden=!on;$('bEdit').textContent='Edit'}
-$('bEdit').onclick=()=>{main.innerHTML='<textarea id="ta" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>';$('ta').value=S.orig;setEdit(true);$('ta').focus()};
+$('bEdit').onclick=()=>{
+  main.innerHTML='<div id="ed"><pre class="hljs" aria-hidden="true"><code></code></pre><textarea id="ta" spellcheck="false" autocapitalize="off" autocorrect="off" wrap="off"></textarea></div>';
+  const ta=$('ta'),code=main.querySelector('#ed code'),pre=code.parentNode;let t;
+  const paint=()=>{code.innerHTML=hlRaw(ta.value)+'\n'};
+  const sync=()=>{pre.scrollTop=ta.scrollTop;pre.scrollLeft=ta.scrollLeft};
+  ta.value=S.orig;paint();setEdit(true);
+  ta.oninput=()=>{clearTimeout(t);t=setTimeout(()=>{paint();sync()},ta.value.length>100000?400:60)};
+  ta.onscroll=sync;ta.focus()};
 $('bSave').onclick=async()=>{const v=$('ta').value;
   try{const r=await api('file?'+qs({path:P(S.file),mtime:S.mtime}),{method:'PUT',body:v});
     S.mtime=r.mtime;S.orig=v;toast('Saved ✓',1500);showView(v);setEdit(false)}catch(e){toast(e.message,6000)}};
-function diffHTML(t){if(!t.trim())return '<div class="empty">no differences</div>';
-  return '<pre>'+t.split('\n').map(l=>{const c=l.startsWith('@@')?'h':l.startsWith('+++')||l.startsWith('---')||l.startsWith('diff ')||l.startsWith('index ')?'m':l[0]==='+'?'a':l[0]==='-'?'r':'';
-    return `<span class="d ${c}">${esc(l)||' '}</span>`}).join('')+'</pre>'}
+const dcls=l=>l.startsWith('@@')?'h':l.startsWith('+++')||l.startsWith('---')||l.startsWith('diff ')||l.startsWith('index ')?'m':l[0]==='+'?'a':l[0]==='-'?'r':'';
+const diffLines=ls=>'<pre>'+ls.map(l=>`<span class="d ${dcls(l)}">${esc(l)||' '}</span>`).join('')+'</pre>';
+function diffHTML(t){if(!t.trim())return '<div class="empty">no differences</div>';return diffLines(t.split('\n'))}
+function modal(title,body,ok){return new Promise(res=>{const m=document.createElement('div');m.className='modal';
+  m.innerHTML=`<div><b>${esc(title)}</b><div class="mb"></div><div class="tools" style="padding:0;border:0"><button class="c">Cancel</button><button class="p k">${esc(ok)}</button></div></div>`;
+  m.querySelector('.mb').append(body);document.body.append(m);
+  const done=v=>{m.remove();res(v)};m.querySelector('.c').onclick=()=>done(false);m.querySelector('.k').onclick=()=>done(true);
+  const ta=m.querySelector('textarea');if(ta)ta.focus()})}
+const mkpre=t=>{const p=document.createElement('pre');p.textContent=t;return p};
+const R=()=>P(S.repo||'');
+async function repoBar(){S.repos=await api('repos?'+qs({path:P('')}));if(!S.repos.length)return null;
+  if(!S.repos.some(r=>r.path===S.repo))S.repo=S.repos[0].path;
+  return S.repos.length>1?'<div class="tools"><select id="rsel">'+S.repos.map(r=>`<option value="${esc(r.path)}"${r.path===S.repo?' selected':''}>${esc(r.path||'. (project root)')} · ${esc(r.branch)}${r.changes?' ●'+r.changes:''}</option>`).join('')+'</select></div>':''}
+function bindRepo(f){const s=$('rsel');if(s)s.onchange=e=>{S.repo=e.target.value;f()}}
+const rname=()=>S.proj+(S.repo?'/'+S.repo:'');
+const put=(p,o,body)=>api(p+'?'+qs({path:R(),...o}),{method:'PUT',body});
+async function stage(file,unstage,again){try{await put('stage',{file,action:unstage?'unstage':'stage'});again?again():changes()}catch(e){toast(e.message,6000)}}
+async function doCommit(){
+  const s=S.status,st=s.files.filter(f=>f.x!==' '&&f.x!=='?');
+  if(!st.length)return toast('Nothing staged — accept (stage) changes first');
+  const w=document.createElement('div');w.append(mkpre(st.map(f=>f.x+' '+f.path).join('\n')));
+  const ta=document.createElement('textarea');ta.placeholder='Commit message';ta.rows=4;w.append(ta);
+  if(!await modal(`Commit ${st.length} staged file(s)`,w,'Commit'))return;
+  try{const r=await put('commit',{},ta.value);toast('Committed '+r.hash+' ✓',2500);changes()}catch(e){toast(e.message,8000)}}
+async function doPull(){
+  try{toast('Fetching…',90000);const o=await api('incoming?'+qs({path:R()}));$('msg').style.display='none';
+    if(!o.commits.length)return toast('Already up to date');
+    const w=document.createElement('div');
+    w.append(mkpre(`${o.upstream}\n`+(o.dirty?'⚠ You have uncommitted changes; rebase pull will refuse until you commit or stash them.\n':'')+'\n'+o.commits.map(c=>`${c.hash} ${c.subject} (${c.author})`).join('\n')+(o.stat?'\n\n'+o.stat:'')));
+    if(!await modal(`Pull ${o.commits.length} commit(s) (rebase)?`,w,'Pull'))return;
+    toast('Pulling…',90000);await put('pull',{});toast('Pulled ✓',2500);changes()
+  }catch(e){toast(e.message,10000)}}
+async function doPush(){
+  try{const o=await api('outgoing?'+qs({path:R()}));
+    if(o.upstream&&!o.commits.length)return toast('Nothing to push');
+    const w=document.createElement('div');
+    w.append(mkpre(`${o.branch} → ${o.upstream||'origin/'+o.branch+' (new upstream)'}\n${o.remote||'(no remote "origin")'}\n\n`+
+      (o.upstream?'':'Last commits:\n')+o.commits.map(c=>c.hash+' '+c.subject).join('\n')+(o.stat?'\n\n'+o.stat:'')));
+    if(!await modal(`Push ${o.commits.length} commit(s)?`,w,'Push'))return;
+    toast('Pushing…',90000);const r=await put('push',{});toast('Pushed ✓ '+r.output.split('\n').pop(),4000);changes()
+  }catch(e){toast(e.message,10000)}}
 async function changes(){
   bar(false);$('crumb').textContent=S.proj+' · working tree';main.innerHTML='<div class="empty">…</div>';
-  try{const s=await api('status?'+qs({path:P('')}));
-    $('crumb').textContent=`${S.proj} · ${s.branch}`;
-    main.innerHTML=s.files.length?'':'<div class="empty">clean ✓</div>';
+  try{const rb=await repoBar();if(rb===null){main.innerHTML='<div class="empty">no git repository in this project</div>';$('crumb').textContent=S.proj;return}
+    const s=await api('status?'+qs({path:R()}));S.status=s;
+    $("crumb").textContent=`${rname()} · ${s.branch}`+(s.ahead?` · ↑${s.ahead}`:'');
+    main.innerHTML=rb+'<div class="tools"><button id="cAll">＋ Stage all</button><button id="cCom" class="p">Commit</button><button id="cPull">Pull</button><button id="cPush">Push'+(s.ahead?' ↑'+s.ahead:'')+'</button></div>'+(s.files.length?'':'<div class="empty">clean ✓</div>');
+    $('cAll').onclick=()=>stage('',false);$('cCom').onclick=doCommit;$('cPush').onclick=doPush;$("cPull").onclick=doPull;bindRepo(changes);
     if(s.files.length){const a=document.createElement('div');a.className='row';a.textContent='All changes (vs HEAD)';a.onclick=()=>showDiff({head:'1'},'all changes');main.append(a)}
-    for(const f of s.files){const r=document.createElement('div');r.className='row';
-      r.innerHTML=`<span class="st">${esc((f.x+f.y).trim()||'?')}</span><span>${esc(f.path)}</span>`;
-      r.onclick=()=>showDiff(f.x==='?'?{file:f.path,untracked:'1'}:{file:f.path,head:'1'},f.path);main.append(r)}
+    S.chgs=s.files.map(f=>({f,o:f.x==='?'?{file:f.path,untracked:'1'}:{file:f.path,head:'1'},title:f.path}));
+    s.files.forEach((f,i)=>{const r=document.createElement('div');r.className='row';
+      const staged=f.x!==' '&&f.x!=='?';
+      r.innerHTML=`<span class="st" ${staged?'style="color:#3fb950"':''}>${esc((f.x+f.y).trim()||'?')}</span><span>${esc(f.path)}</span>`;
+      r.onclick=()=>showFile(i);main.append(r)})
   }catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
-async function showDiff(o,title){
-  try{const d=await api('diff?'+qs({path:P(''),...o}));main.innerHTML=diffHTML(d.diff);bar(true,title);setEdit(false,true);
+function splitHunks(t){const L=t.split('\n'),i=L.findIndex(l=>l.startsWith('@@'));if(i<0)return{head:L,hunks:[]};
+  const hs=[];let cur;for(const l of L.slice(i)){if(l.startsWith('@@')){cur=[l];hs.push(cur)}else cur.push(l)}
+  for(const h of hs)while(h.length&&h[h.length-1]==='')h.pop();
+  return{head:L.slice(0,i).filter(Boolean),hunks:hs}}
+async function showFile(i){
+  const c=S.chgs[i],f=c.f,keep=main.scrollTop;
+  try{let parts;
+    if(f.x==='?'){const d=await api('diff?'+qs({path:R(),file:f.path,untracked:'1'}));parts=[{label:'Untracked (new file)',diff:d.diff,staged:false,whole:true}]}
+    else{const [a,b]=await Promise.all([api('diff?'+qs({path:R(),file:f.path,staged:'1'})),api('diff?'+qs({path:R(),file:f.path}))]);
+      parts=[{label:'Staged',diff:a.diff,staged:true},{label:'Unstaged',diff:b.diff,staged:false}]}
+    main.innerHTML='';const again=()=>showFile(i);let any=false;
+    for(const p of parts){if(!p.diff.trim())continue;any=true;
+      const h=document.createElement('div');h.className='row sec';
+      h.innerHTML=`<b>${p.label}</b>`;const fb=document.createElement('button');fb.className=p.staged?'':'p';fb.textContent=p.staged?'Unstage file':'✓ Accept file';
+      fb.onclick=e=>{e.stopPropagation();stage(f.path,p.staged,again)};h.append(fb);main.append(h);
+      const sp=splitHunks(p.diff);
+      if(!sp.hunks.length||p.whole){const d=document.createElement('div');d.innerHTML=diffHTML(p.diff);main.append(d);continue}
+      const hd=document.createElement('div');hd.innerHTML=diffLines(sp.head);main.append(hd);
+      for(const hk of sp.hunks){const hb=document.createElement('div');hb.className='hb';
+        const b=document.createElement('button');b.className=p.staged?'':'p';b.textContent=p.staged?'Unstage hunk':'✓ Accept hunk';
+        const lbl=document.createElement('span');lbl.textContent=hk[0].replace(/^(@@[^@]*@@).*/,'$1');
+        b.onclick=async()=>{try{await put('hunk',{reverse:p.staged?'1':''},sp.head.join('\n')+'\n'+hk.join('\n')+'\n');again()}catch(e){toast(e.message,6000)}};
+        hb.append(lbl,b);main.append(hb);const d=document.createElement('div');d.innerHTML=diffLines(hk.slice(1));main.append(d)}}
+    if(!any)main.innerHTML='<div class="empty">no differences</div>';
+    main.scrollTop=keep;bar(true,f.path);setEdit(false,true);
+    setNav(S.chgs.length,i,j=>showFile(j));
+    $('bBack').onclick=()=>{bar(false);changes()}
+  }catch(e){toast(e.message)}}
+async function showDiff(o,title,i){
+  try{const d=await api('diff?'+qs({path:R(),...o}));main.innerHTML=diffHTML(d.diff);main.scrollTop=0;bar(true,title);setEdit(false,true);
+    if(i!=null)setNav(S.chgs.length,i,j=>showDiff(S.chgs[j].o,S.chgs[j].title,j));
     $('bBack').onclick=()=>{bar(false);changes()}}catch(e){toast(e.message)}}
 async function log(){
-  bar(false);$('crumb').textContent=S.proj+' · history';main.innerHTML='<div class="empty">…</div>';
-  try{const l=await api('log?'+qs({path:P('')}));main.innerHTML='';
+  bar(false);$('crumb').textContent=rname()+' · history';main.innerHTML='<div class="empty">…</div>';
+  try{const rb=await repoBar();if(rb===null){main.innerHTML='<div class="empty">no git repository in this project</div>';return}
+    const l=await api('log?'+qs({path:R()}));main.innerHTML=rb;bindRepo(log);
     for(const c of l){const r=document.createElement('div');r.className='row';
       r.innerHTML=`<span class="st">${esc(c.hash)}</span><span>${esc(c.subject)}</span><small>${esc(c.when)}</small>`;
-      r.onclick=async()=>{try{const d=await api('show?'+qs({path:P(''),hash:c.hash}));main.innerHTML=diffHTML(d.diff);bar(true,c.hash+' '+c.subject);setEdit(false,true);$('bBack').onclick=()=>{bar(false);log()}}catch(e){toast(e.message)}};
+      r.onclick=async()=>{try{const d=await api('show?'+qs({path:R(),hash:c.hash}));main.innerHTML=diffHTML(d.diff);bar(true,c.hash+' '+c.subject);setEdit(false,true);$('bBack').onclick=()=>{bar(false);log()}}catch(e){toast(e.message)}};
       main.append(r)}
   }catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
 async function init(){
@@ -116,7 +232,7 @@ async function init(){
     sel.innerHTML=ps.map(p=>`<option value="${esc(p.name)}">${esc(p.name)}${p.changes?' ●'+p.changes:''}</option>`).join('');
     S.proj=localStorage.wproj&&ps.some(p=>p.name===localStorage.wproj)?localStorage.wproj:ps[0]?.name||'';sel.value=S.proj;
     tab('files')}catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}<br>Open the link with ?t=TOKEN once.</div>`}}
-$('proj').onchange=e=>{S.proj=e.target.value;localStorage.wproj=S.proj;S.dir='';S.file=null;tab(S.tab)};
+$('proj').onchange=e=>{S.proj=e.target.value;localStorage.wproj=S.proj;S.dir='';S.repo='';S.file=null;tab(S.tab)};
 $('reload').onclick=()=>{S.file?openFile(S.file):render()};
 $('tFiles').onclick=()=>tab('files');$('tChanges').onclick=()=>tab('changes');$('tLog').onclick=()=>tab('log');
 addEventListener('beforeunload',e=>{if(S.edit&&$('ta')&&$('ta').value!==S.orig){e.preventDefault()}});

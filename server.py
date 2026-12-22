@@ -4,7 +4,8 @@
 Stdlib only, binds 127.0.0.1. Auth: WEBIDE_TOKEN (open /?t=TOKEN once, a cookie is set).
 All URLs in the UI are relative, so it works behind a /webide/ proxy prefix.
 """
-import hmac, json, mimetypes, os, subprocess
+import hmac, json, mimetypes, os, subprocess, tempfile, zipfile
+from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -16,6 +17,7 @@ HOST = os.environ.get("WEBIDE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("WEBIDE_PORT", "8004"))
 TOKEN = os.environ.get("WEBIDE_TOKEN", "")
 MAX_FILE = 2 * 1024 * 1024
+MAX_UPLOAD = 500 * 1024 * 1024
 HIDDEN = {".git", "node_modules", "target", "__pycache__", ".pytest_cache", ".direnv"}
 GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
 
@@ -46,9 +48,9 @@ def repo_of(rel):
     raise Bad(400, "not inside a git repository")
 
 
-def git(repo, *args):
-    r = subprocess.run(["git", "--no-pager", "-c", "core.quotepath=off", "-C", str(repo), *args],
-                       capture_output=True, timeout=20, env=GIT_ENV)
+def git(repo, *args, timeout=20):
+    r = subprocess.run(["git", "--no-pager", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", str(repo), *args],
+                       capture_output=True, timeout=timeout, env=GIT_ENV)
     return r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
 
 
@@ -105,6 +107,8 @@ class H(BaseHTTPRequestHandler):
                 if (HERE / "static") not in f.parents or not f.is_file():
                     raise Bad(404, "not found")
                 return self._send(200, f.read_bytes(), mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+            if method == "GET" and u.path == "/api/download":
+                return self._download(q)
             if u.path.startswith("/api/"):
                 return self._send(200, getattr(self, "api_" + method.lower() + "_" + u.path[5:].replace("/", "_"))(q))
             raise Bad(404, "not found")
@@ -121,7 +125,74 @@ class H(BaseHTTPRequestHandler):
     def do_PUT(self):
         self._handle("PUT")
 
+    def _download(self, q):
+        p = safe(q.get("path"))
+        if p.is_dir():
+            f = tempfile.TemporaryFile()
+            total = 0
+            with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as zf:
+                for dp, dn, fn in os.walk(p):
+                    dn[:] = [d for d in dn if d not in HIDDEN and not os.path.islink(os.path.join(dp, d))]
+                    for n in fn:
+                        fp = os.path.join(dp, n)
+                        if os.path.islink(fp):
+                            continue
+                        total += os.path.getsize(fp)
+                        if total > MAX_UPLOAD:
+                            raise Bad(413, "directory too large to zip")
+                        zf.write(fp, os.path.relpath(fp, p.parent))
+            name, ctype = (p.name or "root") + ".zip", "application/zip"
+            size = f.seek(0, 2)
+            f.seek(0)
+        else:
+            f = open(p, "rb")
+            name, ctype = p.name, "application/octet-stream"
+            size = os.fstat(f.fileno()).st_size
+        with f:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(name))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            while chunk := f.read(65536):
+                self.wfile.write(chunk)
+
     # ---- API -------------------------------------------------------------
+    def api_put_upload(self, q):
+        d = safe(q.get("path", ""))
+        if not d.is_dir():
+            raise Bad(400, "not a directory")
+        name = q.get("name", "")
+        if not name or any(c in name for c in "/\\\0") or name in (".", "..") or len(name.encode()) > 240:
+            raise Bad(400, "bad file name")
+        dest = d / name
+        if ".git" in dest.relative_to(ROOT).parts:
+            raise Bad(403, "forbidden")
+        if dest.is_symlink() or dest.is_dir() or (dest.exists() and q.get("overwrite") != "1"):
+            raise Bad(409, "exists")
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_UPLOAD:
+            raise Bad(413, "too large")
+        tmp = d / f".{name}.webide.up"
+        try:
+            with open(tmp, "wb") as out:
+                left = n
+                while left:
+                    b = self.rfile.read(min(65536, left))
+                    if not b:
+                        raise Bad(400, "truncated upload")
+                    out.write(b)
+                    left -= len(b)
+            if dest.exists():
+                os.chmod(tmp, dest.stat().st_mode & 0o7777)
+            os.replace(tmp, dest)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+        return {"ok": True, "size": n}
+
     def api_get_projects(self, q):
         out = []
         for d in sorted(ROOT.iterdir()):
@@ -172,6 +243,133 @@ class H(BaseHTTPRequestHandler):
         os.replace(tmp, f)
         return {"mtime": f.stat().st_mtime_ns}
 
+    def _body(self, limit):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > limit:
+            raise Bad(413, "too large")
+        return self.rfile.read(n)
+
+    def _relpath(self, repo, rel):
+        """Validate a repo-relative path from the client (no escaping the repo, no .git)."""
+        safe(str(repo.relative_to(ROOT) / rel), must_exist=False)
+        return rel
+
+    def api_put_stage(self, q):
+        repo = repo_of(q.get("path"))
+        rel = q.get("file", "")
+        unstage = q.get("action") == "unstage"
+        has_head = git(repo, "rev-parse", "--verify", "-q", "HEAD")[0] == 0
+        if rel:
+            self._relpath(repo, rel)
+        spec = ["--", rel] if rel else []
+        if not unstage:
+            code, _, err = git(repo, "add", "-A", *(spec or ["--", "."]))
+        elif has_head:
+            code, _, err = git(repo, "reset", "-q", "HEAD", *spec)
+        else:
+            code, _, err = git(repo, "rm", "-r", "--cached", "-q", "--ignore-unmatch", *(spec or ["--", "."]))
+        if code:
+            raise Bad(500, err.strip() or "git failed")
+        return {"ok": True}
+
+    def api_put_hunk(self, q):
+        repo = repo_of(q.get("path"))
+        patch = self._body(1024 * 1024)
+        if not patch.startswith(b"diff --git "):
+            raise Bad(400, "not a patch")
+        args = ["apply", "--cached", "--recount"] + (["--reverse"] if q.get("reverse") == "1" else []) + ["-"]
+        r = subprocess.run(["git", "--no-pager", "-C", str(repo), *args], input=patch,
+                           capture_output=True, timeout=20, env=GIT_ENV)
+        if r.returncode:
+            raise Bad(409, r.stderr.decode(errors="replace").strip() or "patch failed (file changed?)")
+        return {"ok": True}
+
+    def api_put_commit(self, q):
+        repo = repo_of(q.get("path"))
+        msg = self._body(64 * 1024).decode(errors="replace").strip()
+        if not msg:
+            raise Bad(400, "empty commit message")
+        if git(repo, "diff", "--cached", "--quiet")[0] == 0 and git(repo, "rev-parse", "--verify", "-q", "HEAD")[0] == 0:
+            raise Bad(400, "nothing staged")
+        r = subprocess.run(["git", "--no-pager", "-C", str(repo), "commit", "-q", "-F", "-"], input=msg.encode(),
+                           capture_output=True, timeout=90, env=GIT_ENV)
+        if r.returncode:
+            raise Bad(500, (r.stderr + r.stdout).decode(errors="replace").strip() or "commit failed")
+        return {"hash": git(repo, "rev-parse", "--short", "HEAD")[1].strip()}
+
+    def api_get_outgoing(self, q):
+        repo = repo_of(q.get("path"))
+        _, branch, _ = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+        code, up, _ = git(repo, "rev-parse", "--abbrev-ref", "@{u}")
+        up = up.strip() if code == 0 else None
+        rng = "@{u}..HEAD" if up else "-10"
+        _, out, _ = git(repo, "log", "--pretty=%h\t%s", rng)
+        commits = [dict(zip(("hash", "subject"), l.split("\t", 1))) for l in out.splitlines()]
+        stat = git(repo, "diff", "--stat", "@{u}..HEAD")[1] if up else ""
+        remote = git(repo, "remote", "get-url", "origin")[1].strip()
+        return {"branch": branch.strip(), "upstream": up, "remote": remote, "commits": commits, "stat": stat}
+
+    def api_get_repos(self, q):
+        """The project's git repos: the project itself plus nested repos / submodules (path relative to project)."""
+        base = safe(q.get("path"))
+        found, seen = [], 0
+
+        def scan(d, depth):
+            nonlocal seen
+            seen += 1
+            if (d / ".git").exists():
+                found.append(d)
+            if depth >= 5 or seen > 4000:
+                return
+            try:
+                kids = sorted(d.iterdir())
+            except OSError:
+                return
+            for e in kids:
+                if e.name in HIDDEN or e.name.startswith(".") or e.is_symlink() or not e.is_dir():
+                    continue
+                scan(e, depth + 1)
+
+        scan(base, 0)
+        out = []
+        for r in found:
+            _, br, _ = git(r, "rev-parse", "--abbrev-ref", "HEAD")
+            n = len([l for l in git(r, "status", "--porcelain")[1].splitlines() if l])
+            out.append({"path": str(r.relative_to(base)) if r != base else "", "branch": br.strip(), "changes": n})
+        return out
+
+    def api_get_incoming(self, q):
+        repo = repo_of(q.get("path"))
+        if git(repo, "rev-parse", "--abbrev-ref", "@{u}")[0]:
+            raise Bad(400, "no upstream branch configured")
+        code, out, err = git(repo, "fetch", "-q", timeout=90)
+        if code:
+            raise Bad(500, (err + out).strip() or "fetch failed")
+        _, out, _ = git(repo, "log", "--pretty=%h\t%an\t%s", "HEAD..@{u}")
+        commits = [dict(zip(("hash", "author", "subject"), l.split("\t", 2))) for l in out.splitlines()]
+        _, stat, _ = git(repo, "diff", "--stat", "HEAD...@{u}")
+        return {"upstream": git(repo, "rev-parse", "--abbrev-ref", "@{u}")[1].strip(), "commits": commits, "stat": stat,
+                "dirty": bool(git(repo, "status", "--porcelain", "-uno")[1].strip())}
+
+    def api_put_pull(self, q):
+        repo = repo_of(q.get("path"))
+        code, out, err = git(repo, "pull", "--rebase", timeout=90)
+        if code:
+            if (repo / ".git" / "rebase-merge").exists() or (repo / ".git" / "rebase-apply").exists():
+                git(repo, "rebase", "--abort")  # never leave the repo stuck mid-rebase
+                err += "\nRebase conflicted and was aborted; nothing changed. Resolve in a terminal."
+        if code:
+            raise Bad(500, (err + out).strip() or "pull failed")
+        return {"output": (out + err).strip()}
+
+    def api_put_push(self, q):
+        repo = repo_of(q.get("path"))
+        has_up = git(repo, "rev-parse", "--abbrev-ref", "@{u}")[0] == 0
+        code, out, err = git(repo, "push", *([] if has_up else ["-u", "origin", "HEAD"]), timeout=90)
+        if code:
+            raise Bad(500, (err + out).strip() or "push failed")
+        return {"output": (err + out).strip()}
+
     def api_get_status(self, q):
         repo = repo_of(q.get("path"))
         code, out, err = git(repo, "status", "--porcelain=v1", "-uall")
@@ -179,7 +377,9 @@ class H(BaseHTTPRequestHandler):
             raise Bad(500, err.strip())
         files = [{"x": l[0], "y": l[1], "path": l[3:].split(" -> ")[-1]} for l in out.splitlines() if len(l) > 3]
         _, branch, _ = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-        return {"repo": str(repo.relative_to(ROOT)), "branch": branch.strip(), "files": files}
+        c2, ahead, _ = git(repo, "rev-list", "--count", "@{u}..HEAD")
+        return {"repo": str(repo.relative_to(ROOT)), "branch": branch.strip(), "files": files,
+                "ahead": int(ahead) if c2 == 0 else None}
 
     def api_get_diff(self, q):
         repo = repo_of(q.get("path"))
