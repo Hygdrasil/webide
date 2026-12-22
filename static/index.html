@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>webide</title>
+<link rel="stylesheet" href="static/hljs.css">
+<style>
+:root{--bg:#0d1117;--fg:#e6edf3;--mut:#8b949e;--bd:#30363d;--card:#161b22;--acc:#2f81f7;--add:#1f6f3a55;--del:#a1282855}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif}
+body{display:flex;flex-direction:column;padding-bottom:env(safe-area-inset-bottom)}
+header{display:flex;gap:.5rem;align-items:center;padding:.5rem;border-bottom:1px solid var(--bd);background:var(--card)}
+header select,button{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:.55rem .8rem;min-height:44px}
+header select{flex:1;min-width:0}
+button.p{background:var(--acc);border-color:var(--acc);color:#fff}
+button[hidden]{display:none}
+nav{display:flex;border-bottom:1px solid var(--bd)}
+nav button{flex:1;border:0;border-radius:0;background:none;border-bottom:3px solid transparent}
+nav button.on{border-bottom-color:var(--acc)}
+#crumb{padding:.5rem .75rem;color:var(--mut);font-size:.9rem;overflow-x:auto;white-space:nowrap}
+#crumb a{color:var(--acc);cursor:pointer}
+main{flex:1;overflow:auto;-webkit-overflow-scrolling:touch}
+.row{display:flex;align-items:center;gap:.6rem;padding:.8rem .9rem;border-bottom:1px solid var(--bd);cursor:pointer;word-break:break-all}
+.row small{margin-left:auto;color:var(--mut);white-space:nowrap}
+.st{font:600 .8rem ui-monospace,monospace;min-width:1.6rem;text-align:center;color:#d29922}
+pre{margin:0;padding:.75rem;font:13px/1.45 ui-monospace,Menlo,monospace;overflow:auto;tab-size:4}
+pre code.hljs{padding:0;background:none}
+.ln{counter-reset:l}.ln span.l{display:block;white-space:pre}
+.ln span.l::before{counter-increment:l;content:counter(l);display:inline-block;width:3.2em;margin-right:.8em;text-align:right;color:var(--mut);user-select:none}
+textarea{width:100%;height:100%;border:0;outline:0;resize:none;background:var(--bg);color:var(--fg);padding:.75rem;font:14px/1.45 ui-monospace,Menlo,monospace;tab-size:4;white-space:pre;overflow:auto}
+.d{display:block;white-space:pre}.d.a{background:var(--add)}.d.r{background:var(--del)}.d.h{color:var(--acc);background:#2f81f71a}.d.m{color:var(--mut)}
+#bar{display:flex;gap:.5rem;padding:.5rem;border-top:1px solid var(--bd);background:var(--card);align-items:center}
+#bar .t{flex:1;min-width:0;color:var(--mut);font-size:.85rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#msg{position:fixed;left:.5rem;right:.5rem;bottom:4.5rem;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:.7rem;display:none}
+.empty{padding:2rem;text-align:center;color:var(--mut)}
+@media (prefers-color-scheme:light){:root{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bd:#d0d7de;--card:#f6f8fa;--add:#aceebb88;--del:#ffcecb88}}
+</style></head><body>
+<header><select id="proj" aria-label="project"></select><button id="reload" title="reload">⟳</button></header>
+<nav><button id="tFiles" class="on">Files</button><button id="tChanges">Changes</button><button id="tLog">History</button></nav>
+<div id="crumb"></div>
+<main id="main"></main>
+<div id="bar" hidden><span class="t" id="bt"></span><button id="bBack">← Back</button><button id="bEdit">Edit</button><button id="bSave" class="p" hidden>Save</button></div>
+<div id="msg"></div>
+<script src="static/hljs.js"></script>
+<script src="static/lang-rust.js"></script><script src="static/lang-nix.js"></script><script src="static/lang-dockerfile.js"></script>
+<script>
+const $=id=>document.getElementById(id), main=$('main');
+const S={proj:'',dir:'',tab:'files',file:null,mtime:0,edit:false,orig:''};
+const EXT={py:'python',js:'javascript',mjs:'javascript',ts:'typescript',tsx:'typescript',jsx:'javascript',rs:'rust',nix:'nix',sh:'bash',md:'markdown',yml:'yaml',yaml:'yaml',toml:'ini',json:'json',html:'xml',svg:'xml',css:'css',c:'c',h:'c',cpp:'cpp',go:'go',sql:'sql',dockerfile:'dockerfile',lock:'ini'};
+const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+function toast(m,ms=3500){const e=$('msg');e.textContent=m;e.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>e.style.display='none',ms)}
+async function api(p,opt){const r=await fetch('api/'+p,opt);let j;try{j=await r.json()}catch{j={}}
+  if(!r.ok)throw new Error(j.error||r.statusText);return j}
+const qs=o=>new URLSearchParams(o).toString();
+const lang=n=>{const l=n.toLowerCase();return l==='dockerfile'?'dockerfile':EXT[l.split('.').pop()]};
+function bar(show,title){$('bar').hidden=!show;$('bt').textContent=title||''}
+function tab(t){S.tab=t;S.file=null;S.edit=false;for(const [k,id] of [['files','tFiles'],['changes','tChanges'],['log','tLog']])$(id).classList.toggle('on',k===t);render()}
+function render(){ if(!S.proj)return; ({files:files,changes:changes,log:log})[S.tab]() }
+function crumb(){const parts=S.dir?S.dir.split('/'):[];let h=`<a data-d="">${esc(S.proj)}</a>`,acc='';
+  for(const p of parts){acc+=(acc?'/':'')+p;h+=` / <a data-d="${esc(acc)}">${esc(p)}</a>`}
+  $('crumb').innerHTML=h;$('crumb').querySelectorAll('a').forEach(a=>a.onclick=()=>{S.file=null;S.dir=a.dataset.d;files()})}
+const P=p=>S.proj+(p?'/'+p:'');
+async function files(){
+  if(S.file)return openFile(S.file);
+  bar(false);crumb();main.innerHTML='<div class="empty">…</div>';
+  try{const t=await api('tree?'+qs({path:P(S.dir)}));
+    main.innerHTML=t.length?'':'<div class="empty">empty</div>';
+    for(const e of t){const r=document.createElement('div');r.className='row';r.textContent=(e.dir?'📁 ':'📄 ')+e.name;
+      r.onclick=()=>{const p=(S.dir?S.dir+'/':'')+e.name;if(e.dir){S.dir=p;files()}else openFile(p)};main.append(r)}
+  }catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
+async function openFile(p){
+  S.file=p;S.edit=false;$('crumb').textContent=S.proj+'/'+p;$('bBack').onclick=()=>{S.file=null;files()};
+  try{const f=await api('file?'+qs({path:P(p)}));
+    if(f.binary){main.innerHTML=`<div class="empty">${f.reason} file (${f.size} bytes)</div>`;bar(true,p);setEdit(false,true);return}
+    S.mtime=f.mtime;S.orig=f.text;showView(f.text);bar(true,p);setEdit(false)
+  }catch(e){toast(e.message)}}
+function showView(text){
+  const l=lang(S.file.split('/').pop());let h;
+  try{h=l&&hljs.getLanguage(l)?hljs.highlight(text,{language:l}).value:hljs.highlightAuto(text.slice(0,20000)).value}catch{h=esc(text)}
+  const lines=h.split('\n');// keep spans balanced across lines
+  let open=[],out=[];for(const ln of lines){let pre=open.join('');let m;const re=/<span[^>]*>|<\/span>/g;const st=[...open];
+    while((m=re.exec(ln))){m[0][1]==='/'?st.pop():st.push(m[0])}
+    out.push(`<span class="l">${pre}${ln}${'</span>'.repeat(st.length)}</span>`.replace(/<\/span><\/span>$/,'</span></span>'));open=st}
+  main.innerHTML=`<pre class="ln hljs"><code>${out.join('')}</code></pre>`}
+function setEdit(on,hide){S.edit=on;$('bEdit').hidden=!!hide||on;$('bSave').hidden=!on;$('bEdit').textContent='Edit'}
+$('bEdit').onclick=()=>{main.innerHTML='<textarea id="ta" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>';$('ta').value=S.orig;setEdit(true);$('ta').focus()};
+$('bSave').onclick=async()=>{const v=$('ta').value;
+  try{const r=await api('file?'+qs({path:P(S.file),mtime:S.mtime}),{method:'PUT',body:v});
+    S.mtime=r.mtime;S.orig=v;toast('Saved ✓',1500);showView(v);setEdit(false)}catch(e){toast(e.message,6000)}};
+function diffHTML(t){if(!t.trim())return '<div class="empty">no differences</div>';
+  return '<pre>'+t.split('\n').map(l=>{const c=l.startsWith('@@')?'h':l.startsWith('+++')||l.startsWith('---')||l.startsWith('diff ')||l.startsWith('index ')?'m':l[0]==='+'?'a':l[0]==='-'?'r':'';
+    return `<span class="d ${c}">${esc(l)||' '}</span>`}).join('')+'</pre>'}
+async function changes(){
+  bar(false);$('crumb').textContent=S.proj+' · working tree';main.innerHTML='<div class="empty">…</div>';
+  try{const s=await api('status?'+qs({path:P('')}));
+    $('crumb').textContent=`${S.proj} · ${s.branch}`;
+    main.innerHTML=s.files.length?'':'<div class="empty">clean ✓</div>';
+    if(s.files.length){const a=document.createElement('div');a.className='row';a.textContent='All changes (vs HEAD)';a.onclick=()=>showDiff({head:'1'},'all changes');main.append(a)}
+    for(const f of s.files){const r=document.createElement('div');r.className='row';
+      r.innerHTML=`<span class="st">${esc((f.x+f.y).trim()||'?')}</span><span>${esc(f.path)}</span>`;
+      r.onclick=()=>showDiff(f.x==='?'?{file:f.path,untracked:'1'}:{file:f.path,head:'1'},f.path);main.append(r)}
+  }catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
+async function showDiff(o,title){
+  try{const d=await api('diff?'+qs({path:P(''),...o}));main.innerHTML=diffHTML(d.diff);bar(true,title);setEdit(false,true);
+    $('bBack').onclick=()=>{bar(false);changes()}}catch(e){toast(e.message)}}
+async function log(){
+  bar(false);$('crumb').textContent=S.proj+' · history';main.innerHTML='<div class="empty">…</div>';
+  try{const l=await api('log?'+qs({path:P('')}));main.innerHTML='';
+    for(const c of l){const r=document.createElement('div');r.className='row';
+      r.innerHTML=`<span class="st">${esc(c.hash)}</span><span>${esc(c.subject)}</span><small>${esc(c.when)}</small>`;
+      r.onclick=async()=>{try{const d=await api('show?'+qs({path:P(''),hash:c.hash}));main.innerHTML=diffHTML(d.diff);bar(true,c.hash+' '+c.subject);setEdit(false,true);$('bBack').onclick=()=>{bar(false);log()}}catch(e){toast(e.message)}};
+      main.append(r)}
+  }catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
+async function init(){
+  try{const ps=await api('projects');const sel=$('proj');
+    sel.innerHTML=ps.map(p=>`<option value="${esc(p.name)}">${esc(p.name)}${p.changes?' ●'+p.changes:''}</option>`).join('');
+    S.proj=localStorage.wproj&&ps.some(p=>p.name===localStorage.wproj)?localStorage.wproj:ps[0]?.name||'';sel.value=S.proj;
+    tab('files')}catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}<br>Open the link with ?t=TOKEN once.</div>`}}
+$('proj').onchange=e=>{S.proj=e.target.value;localStorage.wproj=S.proj;S.dir='';S.file=null;tab(S.tab)};
+$('reload').onclick=()=>{S.file?openFile(S.file):render()};
+$('tFiles').onclick=()=>tab('files');$('tChanges').onclick=()=>tab('changes');$('tLog').onclick=()=>tab('log');
+addEventListener('beforeunload',e=>{if(S.edit&&$('ta')&&$('ta').value!==S.orig){e.preventDefault()}});
+init();
+</script></body></html>
