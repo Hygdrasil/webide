@@ -4,7 +4,7 @@
 Stdlib only, binds 127.0.0.1. Auth: WEBIDE_TOKEN (open /?t=TOKEN once, a cookie is set).
 All URLs in the UI are relative, so it works behind a /webide/ proxy prefix.
 """
-import hmac, json, mimetypes, os, subprocess, tempfile, zipfile
+import hmac, json, mimetypes, os, re, subprocess, tempfile, zipfile
 from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
@@ -52,6 +52,31 @@ def git(repo, *args, timeout=20):
     r = subprocess.run(["git", "--no-pager", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", str(repo), *args],
                        capture_output=True, timeout=timeout, env=GIT_ENV)
     return r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
+
+
+def remotes(repo):
+    d = {}
+    for l in git(repo, "remote", "-v")[1].splitlines():
+        p = l.split()
+        if len(p) >= 2 and p[0] not in d:
+            d[p[0]] = p[1]
+    return d
+
+
+def branch_of(repo):
+    return git(repo, "rev-parse", "--abbrev-ref", "HEAD")[1].strip()
+
+
+def tracking(repo):
+    """(remote ref, has_upstream, remote name). Raises 428 'no remote' if the repo has no remote at all."""
+    code, up, _ = git(repo, "rev-parse", "--abbrev-ref", "@{u}")
+    if code == 0:
+        return up.strip(), True, up.strip().split("/")[0]
+    rm = remotes(repo)
+    if not rm:
+        raise Bad(428, "no remote")
+    r = "origin" if "origin" in rm else next(iter(rm))
+    return f"{r}/{branch_of(repo)}", False, r
 
 
 def is_text(data):
@@ -297,18 +322,6 @@ class H(BaseHTTPRequestHandler):
             raise Bad(500, (r.stderr + r.stdout).decode(errors="replace").strip() or "commit failed")
         return {"hash": git(repo, "rev-parse", "--short", "HEAD")[1].strip()}
 
-    def api_get_outgoing(self, q):
-        repo = repo_of(q.get("path"))
-        _, branch, _ = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-        code, up, _ = git(repo, "rev-parse", "--abbrev-ref", "@{u}")
-        up = up.strip() if code == 0 else None
-        rng = "@{u}..HEAD" if up else "-10"
-        _, out, _ = git(repo, "log", "--pretty=%h\t%s", rng)
-        commits = [dict(zip(("hash", "subject"), l.split("\t", 1))) for l in out.splitlines()]
-        stat = git(repo, "diff", "--stat", "@{u}..HEAD")[1] if up else ""
-        remote = git(repo, "remote", "get-url", "origin")[1].strip()
-        return {"branch": branch.strip(), "upstream": up, "remote": remote, "commits": commits, "stat": stat}
-
     def api_get_repos(self, q):
         """The project's git repos: the project itself plus nested repos / submodules (path relative to project)."""
         base = safe(q.get("path"))
@@ -338,34 +351,69 @@ class H(BaseHTTPRequestHandler):
             out.append({"path": str(r.relative_to(base)) if r != base else "", "branch": br.strip(), "changes": n})
         return out
 
+    def api_get_outgoing(self, q):
+        repo = repo_of(q.get("path"))
+        ref, has_up, remote = tracking(repo)
+        rng = "@{u}..HEAD" if has_up else ("-10" if git(repo, "rev-parse", "--verify", "-q", ref)[0] else ref + "..HEAD")
+        _, out, _ = git(repo, "log", "--pretty=%h\t%s", rng)
+        commits = [dict(zip(("hash", "subject"), l.split("\t", 1))) for l in out.splitlines()]
+        stat = git(repo, "diff", "--stat", rng.replace("..HEAD", "...HEAD"))[1] if ".." in rng else ""
+        return {"branch": branch_of(repo), "upstream": ref if has_up else None, "target": ref,
+                "remote": remotes(repo).get(remote, ""), "commits": commits, "stat": stat}
+
+    def api_put_remote(self, q):
+        """Add a remote (used when push/pull find none configured)."""
+        repo = repo_of(q.get("path"))
+        name, url = q.get("name", "origin").strip(), q.get("url", "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.startswith("-"):
+            raise Bad(400, "bad remote name")
+        if not url or url.startswith("-") or any(c.isspace() or ord(c) < 32 for c in url):
+            raise Bad(400, "bad remote URL")
+        if name in remotes(repo):
+            raise Bad(409, f"remote {name} already exists")
+        code, _, err = git(repo, "remote", "add", name, url)
+        if code:
+            raise Bad(500, err.strip() or "git remote add failed")
+        return {"ok": True}
+
     def api_get_incoming(self, q):
         repo = repo_of(q.get("path"))
-        if git(repo, "rev-parse", "--abbrev-ref", "@{u}")[0]:
-            raise Bad(400, "no upstream branch configured")
-        code, out, err = git(repo, "fetch", "-q", timeout=90)
+        ref, has_up, remote = tracking(repo)
+        code, out, err = git(repo, "fetch", "-q", *([] if has_up else [remote]), timeout=90)
         if code:
             raise Bad(500, (err + out).strip() or "fetch failed")
-        _, out, _ = git(repo, "log", "--pretty=%h\t%an\t%s", "HEAD..@{u}")
-        commits = [dict(zip(("hash", "author", "subject"), l.split("\t", 2))) for l in out.splitlines()]
-        _, stat, _ = git(repo, "diff", "--stat", "HEAD...@{u}")
-        return {"upstream": git(repo, "rev-parse", "--abbrev-ref", "@{u}")[1].strip(), "commits": commits, "stat": stat,
+        exists = git(repo, "rev-parse", "--verify", "-q", ref)[0] == 0
+        commits, stat = [], ""
+        if exists:
+            _, out, _ = git(repo, "log", "--pretty=%h\t%an\t%s", f"HEAD..{ref}")
+            commits = [dict(zip(("hash", "author", "subject"), l.split("\t", 2))) for l in out.splitlines()]
+            stat = git(repo, "diff", "--stat", f"HEAD...{ref}")[1]
+        return {"upstream": ref, "has_upstream": has_up, "exists": exists, "commits": commits, "stat": stat,
                 "dirty": bool(git(repo, "status", "--porcelain", "-uno")[1].strip())}
 
     def api_put_pull(self, q):
         repo = repo_of(q.get("path"))
-        code, out, err = git(repo, "pull", "--rebase", timeout=90)
+        ref, has_up, remote = tracking(repo)
+        if has_up:
+            code, out, err = git(repo, "pull", "--rebase", timeout=90)
+        else:
+            git(repo, "fetch", "-q", remote, timeout=90)
+            if git(repo, "rev-parse", "--verify", "-q", ref)[0]:
+                raise Bad(400, f"{ref} does not exist on the remote yet; push first")
+            code, out, err = git(repo, "pull", "--rebase", remote, ref[len(remote) + 1:], timeout=90)
+            if code == 0:
+                git(repo, "branch", f"--set-upstream-to={ref}")
         if code:
             if (repo / ".git" / "rebase-merge").exists() or (repo / ".git" / "rebase-apply").exists():
                 git(repo, "rebase", "--abort")  # never leave the repo stuck mid-rebase
                 err += "\nRebase conflicted and was aborted; nothing changed. Resolve in a terminal."
-        if code:
             raise Bad(500, (err + out).strip() or "pull failed")
         return {"output": (out + err).strip()}
 
     def api_put_push(self, q):
         repo = repo_of(q.get("path"))
-        has_up = git(repo, "rev-parse", "--abbrev-ref", "@{u}")[0] == 0
-        code, out, err = git(repo, "push", *([] if has_up else ["-u", "origin", "HEAD"]), timeout=90)
+        ref, has_up, remote = tracking(repo)
+        code, out, err = git(repo, "push", *([] if has_up else ["-u", remote, "HEAD"]), timeout=90)
         if code:
             raise Bad(500, (err + out).strip() or "push failed")
         return {"output": (err + out).strip()}

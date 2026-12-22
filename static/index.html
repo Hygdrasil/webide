@@ -155,23 +155,37 @@ async function doCommit(){
   const ta=document.createElement('textarea');ta.placeholder='Commit message';ta.rows=4;w.append(ta);
   if(!await modal(`Commit ${st.length} staged file(s)`,w,'Commit'))return;
   try{const r=await put('commit',{},ta.value);toast('Committed '+r.hash+' ✓',2500);changes()}catch(e){toast(e.message,8000)}}
-async function doPull(){
+async function pullGo(){
   try{toast('Fetching…',90000);const o=await api('incoming?'+qs({path:R()}));$('msg').style.display='none';
+    if(!o.exists)return toast(o.upstream+" doesn't exist on the remote yet — push first",6000);
     if(!o.commits.length)return toast('Already up to date');
     const w=document.createElement('div');
     w.append(mkpre(`${o.upstream}\n`+(o.dirty?'⚠ You have uncommitted changes; rebase pull will refuse until you commit or stash them.\n':'')+'\n'+o.commits.map(c=>`${c.hash} ${c.subject} (${c.author})`).join('\n')+(o.stat?'\n\n'+o.stat:'')));
     if(!await modal(`Pull ${o.commits.length} commit(s) (rebase)?`,w,'Pull'))return;
     toast('Pulling…',90000);await put('pull',{});toast('Pulled ✓',2500);changes()
-  }catch(e){toast(e.message,10000)}}
-async function doPush(){
+  }catch(e){if(e.message==='no remote')throw e;toast(e.message,10000)}}
+async function pushGo(){
   try{const o=await api('outgoing?'+qs({path:R()}));
     if(o.upstream&&!o.commits.length)return toast('Nothing to push');
     const w=document.createElement('div');
-    w.append(mkpre(`${o.branch} → ${o.upstream||'origin/'+o.branch+' (new upstream)'}\n${o.remote||'(no remote "origin")'}\n\n`+
+    w.append(mkpre(`${o.branch} → ${o.upstream||o.target+' (new upstream)'}\n${o.remote}\n\n`+
       (o.upstream?'':'Last commits:\n')+o.commits.map(c=>c.hash+' '+c.subject).join('\n')+(o.stat?'\n\n'+o.stat:'')));
     if(!await modal(`Push ${o.commits.length} commit(s)?`,w,'Push'))return;
     toast('Pushing…',90000);const r=await put('push',{});toast('Pushed ✓ '+r.output.split('\n').pop(),4000);changes()
-  }catch(e){toast(e.message,10000)}}
+  }catch(e){if(e.message==='no remote')throw e;toast(e.message,10000)}}
+async function withRemote(fn){
+  try{await fn();return}catch(e){if(e.message!=='no remote')return toast(e.message,10000)}
+  $('msg').style.display='none';
+  const w=document.createElement('div');
+  w.append(mkpre('This repository has no remote configured. Enter where to push to / pull from.'));
+  const nm=document.createElement('input'),url=document.createElement('input');
+  nm.value='origin';nm.placeholder='remote name';url.placeholder='URL, e.g. git@github.com:user/repo.git';
+  for(const i of [nm,url]){i.autocapitalize='off';i.spellcheck=false;i.style.cssText='width:100%;margin-top:.5rem;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:.6rem;font:14px ui-monospace,monospace'}
+  w.append(nm,url);
+  if(!await modal('No remote configured',w,'Add remote & continue'))return;
+  try{await put('remote',{name:nm.value,url:url.value});toast('Remote '+nm.value+' added',1500);await fn()}
+  catch(e){toast(e.message==='no remote'?'Still no remote':e.message,10000)}}
+const doPull=()=>withRemote(pullGo),doPush=()=>withRemote(pushGo);
 async function changes(){
   bar(false);$('crumb').textContent=S.proj+' · working tree';main.innerHTML='<div class="empty">…</div>';
   try{const rb=await repoBar();if(rb===null){main.innerHTML='<div class="empty">no git repository in this project</div>';$('crumb').textContent=S.proj;return}
