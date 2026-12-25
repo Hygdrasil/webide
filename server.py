@@ -4,7 +4,7 @@
 Stdlib only, binds 127.0.0.1. Auth: WEBIDE_TOKEN (open /?t=TOKEN once, a cookie is set).
 All URLs in the UI are relative, so it works behind a /webide/ proxy prefix.
 """
-import hmac, json, mimetypes, os, re, subprocess, tempfile, zipfile
+import hmac, json, mimetypes, os, re, shutil, subprocess, tempfile, zipfile
 from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
@@ -77,6 +77,27 @@ def tracking(repo):
         raise Bad(428, "no remote")
     r = "origin" if "origin" in rm else next(iter(rm))
     return f"{r}/{branch_of(repo)}", False, r
+
+
+def good_name(name):
+    if not name or any(c in name for c in "/\\\0") or name in (".", "..") or len(name.encode()) > 240:
+        raise Bad(400, "bad name")
+    if name == ".git":
+        raise Bad(403, "forbidden")
+    return name
+
+
+def entry(rel):
+    """Resolve an existing entry WITHOUT following a final symlink (so deleting/renaming a link acts on the link).
+    Refuses project roots and ROOT itself."""
+    rel = (rel or "").strip("/")
+    if "/" not in rel:
+        raise Bad(400, "cannot modify a project root")
+    parent, name = rel.rsplit("/", 1)
+    p = safe(parent) / good_name(name)
+    if not os.path.lexists(p):
+        raise Bad(404, "not found")
+    return p
 
 
 def is_text(data):
@@ -217,6 +238,65 @@ class H(BaseHTTPRequestHandler):
             if tmp.exists():
                 tmp.unlink()
         return {"ok": True, "size": n}
+
+    def api_put_create(self, q):
+        d = safe(q.get("path", ""))
+        if not d.is_dir():
+            raise Bad(400, "not a directory")
+        dest = d / good_name(q.get("name", ""))
+        if os.path.lexists(dest):
+            raise Bad(409, "exists")
+        if q.get("type") == "dir":
+            dest.mkdir()
+        else:
+            dest.touch()
+        return {"ok": True}
+
+    def api_put_rename(self, q):
+        p = entry(q.get("path"))
+        dest = p.with_name(good_name(q.get("name", "")))
+        if os.path.lexists(dest):
+            raise Bad(409, "exists")
+        os.rename(p, dest)
+        return {"ok": True}
+
+    def _dest(self, src, q):
+        """Destination for move/copy: `to` is a root-relative full path (parent must exist, name must be free)."""
+        to = (q.get("to") or "").strip("/")
+        if "/" not in to:
+            raise Bad(400, "bad destination")
+        parent, name = to.rsplit("/", 1)
+        d = safe(parent)
+        if not d.is_dir():
+            raise Bad(400, "destination folder does not exist")
+        dest = d / good_name(name)
+        if os.path.lexists(dest):
+            raise Bad(409, "exists")
+        if src.is_dir() and not src.is_symlink() and (d == src or src in d.parents):
+            raise Bad(400, "cannot put a folder inside itself")
+        return dest
+
+    def api_put_move(self, q):
+        src = entry(q.get("path"))
+        shutil.move(src, self._dest(src, q))
+        return {"ok": True}
+
+    def api_put_copy(self, q):
+        src = entry(q.get("path"))
+        dest = self._dest(src, q)
+        if src.is_dir() and not src.is_symlink():
+            shutil.copytree(src, dest, symlinks=True)
+        else:
+            shutil.copy2(src, dest, follow_symlinks=False)
+        return {"ok": True}
+
+    def api_put_delete(self, q):
+        p = entry(q.get("path"))
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            p.unlink()
+        return {"ok": True}
 
     def api_get_projects(self, q):
         out = []
