@@ -36,15 +36,17 @@ textarea{width:100%;height:100%;border:0;outline:0;resize:none;background:var(--
 #ed pre,#ed textarea{position:absolute;inset:0;margin:0;padding:.75rem;font:13px/1.45 ui-monospace,Menlo,monospace;tab-size:4;white-space:pre;border:0;outline:0;resize:none}
 #ed pre{overflow:hidden;padding-bottom:calc(.75rem + 24px);padding-right:calc(.75rem + 24px);background:var(--bg)}
 #ed textarea{width:100%;height:100%;overflow:auto;background:transparent;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--fg)}
+#bar[hidden]{display:none}
 #bar button.s{padding:.55rem .65rem;min-width:44px}
 .modal{position:fixed;inset:0;background:#0009;display:flex;align-items:center;justify-content:center;padding:1rem;z-index:9}
+.modal>div>button{text-align:left}
 .modal>div{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:1rem;width:100%;max-width:36rem;max-height:90%;overflow:auto;display:flex;flex-direction:column;gap:.7rem}
 .modal textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:.6rem;font:14px ui-monospace,monospace;margin-top:.5rem}
 .modal pre{padding:0;white-space:pre-wrap;word-break:break-all}
 .row.sec{background:var(--card);cursor:default}.row.sec button{margin-left:auto}
 .hb{display:flex;align-items:center;gap:.6rem;padding:.3rem .75rem;background:#2f81f71a;color:var(--acc);font:12px ui-monospace,monospace}.hb button{margin-left:auto;min-height:36px;padding:.3rem .7rem}
 .tools{display:flex;gap:.5rem;padding:.5rem;border-bottom:1px solid var(--bd)}
-.tools button{flex:1}
+.tools button{flex:1;white-space:nowrap;padding:.55rem .3rem;font-size:.9rem}
 .tools select{flex:1;min-width:0;font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:.55rem;min-height:44px}
 .empty{padding:2rem;text-align:center;color:var(--mut)}
 @media (prefers-color-scheme:light){:root{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bd:#d0d7de;--card:#f6f8fa;--add:#aceebb88;--del:#ffcecb88}}
@@ -90,12 +92,26 @@ async function files(){
   if(S.file)return openFile(S.file);
   bar(false);crumb();main.innerHTML='<div class="empty">…</div>';
   try{const t=await api('tree?'+qs({path:P(S.dir)}));
-    main.innerHTML='<div class="tools"><button id="bUp">⬆ Upload</button><button id="bDir">⬇ Folder (zip)</button></div>'+(t.length?'':'<div class="empty">empty</div>');
+    main.innerHTML='<div class="tools"><button id="bUp">⬆ Upload</button><button id="bNF">＋ File</button><button id="bND">＋ Folder</button><button id="bDir">⬇ Zip</button></div>'+(t.length?'':'<div class="empty">empty</div>');
     $('bUp').onclick=()=>$('fi').click();
+    $('bNF').onclick=()=>mk('file');$('bND').onclick=()=>mk('dir');
     $('bDir').onclick=()=>{const a=document.createElement('a');a.href='api/download?'+qs({path:P(S.dir)});a.download='';document.body.append(a);a.click();a.remove()};
-    for(const e of t){const r=document.createElement('div');r.className='row';r.textContent=(e.dir?'📁 ':'📄 ')+e.name;
-      r.onclick=()=>{const p=(S.dir?S.dir+'/':'')+e.name;if(e.dir){S.dir=p;files()}else openFile(p)};main.append(r)}
+    for(const e of t){const r=document.createElement('div');r.className='row';const p=(S.dir?S.dir+'/':'')+e.name;r.append((e.dir?'📁 ':'📄 ')+e.name);
+      const m=document.createElement('button');m.textContent='⋯';m.title='rename / delete';m.style.marginLeft='auto';m.onclick=ev=>{ev.stopPropagation();rowMenu(p,e)};r.append(m);
+      r.onclick=()=>{if(e.dir){S.dir=p;files()}else openFile(p)};main.append(r)}
   }catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
+const fop=(op,o)=>api(op+'?'+qs(o),{method:'PUT'});
+async function mk(type){const name=prompt(type==='dir'?'New folder name:':'New file name:');if(!name)return;
+  try{await fop('create',{path:P(S.dir),name,type});toast('Created ✓',1800);files()}catch(x){toast(x.message,6000)}}
+function rowMenu(p,e){const m=document.createElement('div');m.className='modal';
+  m.innerHTML=`<div><b></b><button data-a="rename">✏️ Rename</button><button data-a="move">📦 Move</button><button data-a="copy">📋 Copy</button><button data-a="delete">🗑 Delete</button><button data-a="">Cancel</button></div>`;
+  m.querySelector('b').textContent=e.name;document.body.append(m);
+  m.onclick=async ev=>{if(ev.target===m)return m.remove();const a=ev.target.dataset&&ev.target.dataset.a;if(a===undefined)return;m.remove();if(!a)return;
+    try{if(a==='rename'){const n=prompt('New name:',e.name);if(!n||n===e.name)return;await fop('rename',{path:P(p),name:n})}
+      else if(a==='delete'){if(!confirm('Delete '+(e.dir?'folder (with all contents) ':'file ')+e.name+'?'))return;await fop('delete',{path:P(p)})}
+      else{const to=prompt((a==='move'?'Move':'Copy')+' to (path inside '+S.proj+', or other project/path):',a==='copy'?p+' copy':p);if(!to||to===p)return;
+        await fop(a,{path:P(p),to:to.startsWith('/')?to.slice(1):P(to)})}
+      toast('Done ✓',1800);files()}catch(x){toast(x.message,6000)}}}
 async function openFile(p){
   S.file=p;S.edit=false;$('crumb').textContent=S.proj+'/'+p;$('bBack').onclick=()=>{S.file=null;files()};
   try{const f=await api('file?'+qs({path:P(p)}));
