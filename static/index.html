@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark light">
 <title>webide</title>
 <link rel="stylesheet" href="static/hljs.css">
@@ -57,6 +57,12 @@ textarea{width:100%;height:100%;border:0;outline:0;resize:none;background:var(--
 .hint{color:var(--mut);font-size:.85rem;padding:.4rem .6rem}.warn{border:1px solid #d29922;background:#d2992222;border-radius:8px;padding:.6rem;margin-bottom:.6rem}.warn.bad{border-color:#f85149;background:#f8514922}
 button.dng{background:#da3633;border-color:#da3633;color:#fff}button:disabled{opacity:.4}
 .in{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:.6rem;font:14px ui-monospace,monospace}.chk{display:flex;align-items:center;gap:.5rem;min-height:44px}
+.solver{position:fixed;inset:0;z-index:8;background:var(--bg);display:flex;flex-direction:column;padding-bottom:env(safe-area-inset-bottom)}.solver .body{flex:1;overflow:auto}
+.solver .leg{padding:.4rem .75rem;font-size:.85rem;border-bottom:1px solid var(--bd);overflow-wrap:anywhere}.solver pre{padding:.4rem .75rem;white-space:pre-wrap;overflow-wrap:anywhere}.solver button{min-height:48px}.solver .nx{flex:1;min-width:0;border:0;background:none;color:var(--acc);text-align:left;padding:.3rem;opacity:1}
+.cf[data-sel="A"] .B,.cf[data-sel="B"] .A,.cf[data-sel="✎ Edit"] pre.A,.cf[data-sel="✎ Edit"] pre.B{max-height:2.2rem;overflow:hidden;opacity:.45}.solver .ctx{color:var(--mut)}
+.solver .A{background:#2ea04330}.solver .B{background:#2f81f730}.leg .A,.leg .B{border-radius:4px;padding:0 .4rem;font-weight:600}
+.cf{border:2px solid #d29922;border-radius:8px;margin:.4rem;overflow:hidden}.cf.ok{border-color:#3fb950}.cf .tools{border:0;flex-wrap:wrap}.cf .tools button{flex:1 0 auto}.cf button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.cf textarea{height:14rem;font-size:16px;border-top:1px solid var(--bd)}.cf details{padding:0 .75rem;color:var(--mut);font-size:.85rem}
 .empty{padding:2rem;text-align:center;color:var(--mut)}
 @media (prefers-color-scheme:light){:root{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bd:#d0d7de;--card:#f6f8fa;--add:#aceebb88;--del:#ffcecb88;--addw:#8ee6a3;--delw:#ffb3ae}}
 </style></head><body>
@@ -243,7 +249,10 @@ async function pullGo(){
     if(o.rewritten)w.append(el('div',{className:'warn',textContent:'⚠ These are the old versions of commits you rewrote or removed here. Pulling brings them back. To publish your rewritten history, cancel and use Push (force push).'}));
     w.append(mkpre(`${o.upstream}\n`+(o.dirty?'⚠ You have uncommitted changes; rebase pull will refuse until you commit or stash them.\n':'')+'\n'+o.commits.map(c=>`${c.hash} ${c.subject} (${c.author})`).join('\n')+(o.stat?'\n\n'+o.stat:'')));
     if(!await modal(`Pull ${o.commits.length} commit(s) (rebase)?`,w,'Pull'))return;
-    toast('Pulling…',90000);await put('pull',{});toast('Pulled ✓',2500);changes()
+    toast('Pulling…',90000);let r=await put('pull',{});const res={};
+    while(r.conflict){$('msg').style.display='none';const a=await solve(r.conflict);if(!a)return toast('Pull cancelled, your branch is unchanged',4000);
+      res[r.conflict.key]=a;toast('Pulling…',90000);r=await put('pull',{},JSON.stringify({head:r.head,onto:r.onto,resolutions:res}))}
+    toast('Pulled ✓'+(r.skipped&&r.skipped.length?'\nDropped because empty: '+r.skipped.join(', '):''),3500);changes()
   }catch(e){if(e.message==='no remote')throw e;toast(e.message,10000)}}
 async function forcePush(o){const f=o.lost.filter(c=>c.foreign),w=el('div',{}),row=c=>`${c.hash} ${c.subject} (${c.author})`;
   w.append(el('div',{className:'warn',textContent:`⚠ ${o.branch} and ${o.target} have diverged, so a normal push is not possible. A force push replaces the remote branch and removes the ${o.lost.length} commit(s) below from it.`}));
@@ -284,10 +293,15 @@ async function changes(){
     const s=await api('status?'+qs({path:R()}));S.status=s;
     $("crumb").textContent=`${rname()} · ${s.branch}`+(s.ahead?` · ↑${s.ahead}`:'');
     main.innerHTML=rb+'<div class="tools"><button id="cAll">＋ Stage all</button><button id="cCom" class="p">Commit</button><button id="cPull">Pull</button><button id="cPush">Push'+(s.ahead?' ↑'+s.ahead:'')+'</button></div>'+(s.files.length?'':'<div class="empty">clean ✓</div>');
+    const nc=s.files.filter(f=>f.conflict).length;
+    if(s.op||nc){const t=main.querySelector('#cAll').parentNode,b=el('div',{className:'warn',style:'margin:.5rem',textContent:(s.op?`⚠ A ${s.op} is in progress. `:'⚠ ')+(nc?`${nc} file(s) with conflicts: tap them to resolve.`:'All conflicts are resolved.')});
+      t.before(b);if(s.op){for(const id of ['cAll','cCom','cPull','cPush'])$(id).hidden=true;
+        t.append(el('button',{textContent:'Abort '+s.op,onclick:()=>operation('abort',s.op)}),el('button',{className:'p',textContent:'Continue '+s.op,disabled:nc>0,onclick:()=>operation('continue',s.op)}))}}
     $('cAll').onclick=()=>stage('',false);$('cCom').onclick=doCommit;$('cPush').onclick=doPush;$("cPull").onclick=doPull;bindRepo(changes);
     if(s.files.length){const a=document.createElement('div');a.className='row';a.textContent='All changes (vs HEAD)';a.onclick=()=>showDiff({head:'1'},'all changes');main.append(a)}
-    S.chgs=s.files.map(f=>({f,o:f.x==='?'?{file:f.path,untracked:'1'}:{file:f.path,head:'1'},title:f.path}));
-    s.files.forEach((f,i)=>{const r=document.createElement('div');r.className='row';
+    S.chgs=s.files.filter(f=>!f.conflict).map(f=>({f,o:f.x==='?'?{file:f.path,untracked:'1'}:{file:f.path,head:'1'},title:f.path}));
+    for(const f of s.files.filter(f=>f.conflict))main.append(el('div',{className:'row',onclick:()=>solveFile(f)},el('span',{className:'st',style:'color:#f85149',textContent:'⚡'+f.x+f.y}),el('span',{textContent:f.path}),el('small',{textContent:'resolve ›'})));
+    S.chgs.forEach(({f},i)=>{const r=document.createElement('div');r.className='row';
       const staged=f.x!==' '&&f.x!=='?';
       r.innerHTML=`<span class="st" ${staged?'style="color:#3fb950"':''}>${esc((f.x+f.y).trim()||'?')}</span><span>${esc(f.path)}</span>`;
       r.onclick=()=>showFile(i);main.append(r)})
@@ -382,14 +396,17 @@ async function askMsg(title,text,ok){const ta=el('textarea',{rows:8,value:text})
   for(;;){if(!await modal(title,ta,ok))return null;if(ta.value.trim())return ta.value;toast('The message must not be empty')}}
 // send a rewrite; the server asks back before replacing commits that are already pushed
 async function rewrite(op,body){
-  toast('Rewriting…',60000);let r=await put(op,{},JSON.stringify(body));
-  if(r.confirm){$('msg').style.display='none';
+  body={...body,resolutions:{}};let r;
+  for(;;){toast('Rewriting…',60000);r=await put(op,{},JSON.stringify(body));$('msg').style.display='none';
+    if(r.conflict){const a=await solve(r.conflict);if(!a){toast('Cancelled, nothing changed');return false}
+      body.resolutions[r.conflict.key]=a;continue}
+    if(!r.confirm)break;
     const w=el('div',{},el('div',{className:'warn',textContent:r.target
       ?`⚠ ${r.confirm.length} of the commits this replaces are already pushed. Afterwards ${r.target} only accepts a FORCE PUSH, and anyone who already pulled these commits has to realign their copy.`
       :`⚠ ${r.confirm.length} of the commits this replaces are already on a remote (another branch). This branch will no longer share them.`}),
       mkpre(r.confirm.map(c=>c.hash+' '+c.subject).join('\n')));
     if(!await modal('Rewrite pushed history?',w,'Rewrite anyway',true)){toast('Cancelled, nothing changed');return false}
-    toast('Rewriting…',60000);r=await put(op,{},JSON.stringify({...body,confirm:true}))}
+    body.confirm=true}
   if(r.unchanged)toast('Nothing to change');
   else toast(`Done ✓ ${r.old} → ${r.head} (old state stays in the reflog)`+(r.skipped&&r.skipped.length?'\nDropped because empty: '+r.skipped.join(', '):''),6000);
   refreshProj();await log();
@@ -423,6 +440,67 @@ async function rebaseView(c){const o=await api('range?'+qs({path:R(),hash:c.id})
     await rewrite('rebase',{head:o.head,start:c.id,drop,groups:groups.map(g=>({commits:g.commits,message:g.message}))})
   }catch(e){toast(e.message,10000)}};
   bar(false);$('crumb').textContent=rname()+' · interactive rebase';main.scrollTop=0;draw()}
+// ---- conflict solver: A = ours, B = theirs ----
+// conf.files[].segments: plain text or {ours,base,theirs}. Resolves to {path:{text}|{side}}, or null if cancelled ('disk' = keep file as is)
+// choices are kept in localStorage, since phones unload background tabs; the same conflict then starts where it was left
+const drafts={all(){try{return JSON.parse(localStorage.wconf||'[]')}catch{return[]}},get(k){return(this.all().find(d=>d.k===k)||{}).v||[]},
+  set(k,v){const a=this.all().filter(d=>d.k!==k);if(v)a.unshift({k,v});try{localStorage.wconf=JSON.stringify(a.slice(0,10))}catch{}}};
+function solve(conf,extra){return new Promise(res=>{
+  const box=el('div',{className:'solver'}),body=el('div',{className:'body'}),ok=el('button',{className:'p',textContent:'Apply'}),info=el('button',{className:'nx'});
+  const open=[];// one entry per decision: {get()} -> result or undefined
+  const dkey=conf.key+'|'+conf.files.map(f=>f.path).join('|'),old=drafts.get(dkey);let ready=false;
+  const save=()=>{if(ready)drafts.set(dkey,open.map(o=>o.state()))};
+  const done=v=>{box.remove();res(v)};
+  const count=()=>{const n=open.filter(o=>o.get()===undefined).length;info.textContent=n?`↓ ${n} of ${open.length} open`:'all resolved ✓';info.disabled=!n;ok.disabled=n>0;save()};
+  info.onclick=()=>{const o=open.find(o=>o.get()===undefined);if(o)o.card.scrollIntoView({behavior:'smooth',block:'start'})};
+  const pick=(card,btns,b)=>{btns.forEach(x=>x.classList.toggle('on',x===b));card.classList.add('ok');card.dataset.sel=b.textContent;count()};
+  const finals=conf.files.map(f=>{
+    const mine=[];// decisions of this file
+    const head=el('div',{className:'row sec'},el('b',{textContent:f.path}));body.append(head);
+    if(!f.segments){let side;const card=el('div',{className:'cf'}),t=el('div',{className:'tools'});
+      const btns=[['ours','A'],['theirs','B']].map(([k,l])=>el('button',{textContent:`Use ${l}: ${f[k]}`,onclick:e=>{side=k;pick(card,btns,e.target)}}));
+      t.append(...btns);card.append(el('div',{className:'hint',textContent:f.reason+'. Choose one version:'}),t);body.append(card);
+      open.push({card,get:()=>side,state:()=>side,load:v=>{const i=['ours','theirs'].indexOf(v);if(i>=0)btns[i].click()}});return()=>({side})}
+    const segs=f.segments,crlf=segs.some(s=>typeof s==='string'?s.includes('\r\n'):(s.ours+s.theirs).includes('\r\n'));
+    const parts=segs.map((s,i)=>{
+      if(typeof s==='string'){const L=s.split('\n');if(s.endsWith('\n'))L.pop();
+        const show=(a)=>body.append(el('pre',{className:'ctx',textContent:a.join('\n')||' '}));
+        const a=i?3:0,b=i<segs.length-1?3:0;// context lines after / before a conflict
+        if(L.length<=a+b+2)show(L);
+        else{if(a)show(L.slice(0,a));const h=L.slice(a,L.length-b),m=el('pre',{className:'ctx',textContent:`⋯ ${h.length} unchanged lines ⋯`,onclick:()=>{m.textContent=h.join('\n')||' '}});body.append(m);if(b)show(L.slice(-b))}
+        return()=>s}
+      const last=i===segs.length-1,nl=x=>x&&!x.endsWith('\n')?x+(crlf?'\r\n':'\n'):x;
+      let val,ta=null;const card=el('div',{className:'cf'}),t=el('div',{className:'tools'});
+      const set=(b,v)=>{if(ta){if(ta.value!==ta.start&&!confirm('Discard your edited text?'))return;ta.remove();ta=null}val=v;pick(card,btns,b)};
+      const opts=[['A',()=>s.ours],['B',()=>s.theirs],['A + B',()=>nl(s.ours)+s.theirs],['B + A',()=>nl(s.theirs)+s.ours]];
+      const btns=opts.map(([l,v])=>el('button',{textContent:l,onclick:e=>set(e.target,v())}));
+      const ed=el('button',{textContent:'✎ Edit',onclick:()=>{if(ta)return ta.focus();
+        ta=el('textarea',{value:val===undefined?nl(s.ours)+s.theirs:val,spellcheck:false,autocapitalize:'off',wrap:'off'});ta.start=ta.value;
+        ta.oninput=()=>{clearTimeout(ta.t);ta.t=setTimeout(save,300)};card.append(ta);pick(card,btns,ed);if(ready)ta.focus()}});btns.push(ed);t.append(...btns);
+      const side=(k,c)=>el('pre',{className:c,textContent:s[k].replace(/\r?\n$/,'')||'(nothing)'});
+      card.append(side('ours','A'),side('theirs','B'));
+      if(s.base)card.append(el('details',{},el('summary',{textContent:'Original before both changes'}),mkpre(s.base)));
+      card.append(t);body.append(card);
+      const get=()=>{if(!ta)return val;let v=ta.value;if(v&&!v.endsWith('\n')&&(!last||(s.ours.endsWith('\n')&&s.theirs.endsWith('\n'))))v+='\n';return crlf?v.replace(/\r?\n/g,'\r\n'):v};
+      const o={card,get,state:()=>ta?{t:ta.value}:val===undefined?null:btns.findIndex(b=>b.classList.contains('on')),
+        load:v=>{if(v&&typeof v.t==='string'){ed.click();ta.value=v.t}else if(opts[v])btns[v].click()},all:n=>set(btns[n],opts[n][1]())};open.push(o);mine.push(o);return get});
+    if(mine.length>1)head.append(...['A','B'].map((l,n)=>el('button',{textContent:'All '+l,style:n?'margin-left:0':'',onclick:()=>mine.forEach(o=>o.all(n))})));
+    if(!mine.length)body.append(el('div',{className:'hint',textContent:'The contents merge cleanly; just apply.'}));
+    return()=>({text:parts.map(p=>p()).join('')})});
+  ok.onclick=()=>done(Object.fromEntries(conf.files.map((f,i)=>[f.path,finals[i]()])));
+  const leg=el('div',{className:'leg'},el('b',{textContent:'Conflict: '+conf.title}),el('div',{},el('span',{className:'A',textContent:'A'}),' '+conf.ours),el('div',{},el('span',{className:'B',textContent:'B'}),' '+conf.theirs));
+  if(extra)leg.append(el('button',{textContent:extra,style:'margin-top:.4rem',onclick:()=>done('disk')}));
+  const foot=el('div',{id:'bar'},info,el('button',{textContent:'Cancel',onclick:()=>{if(!open.some(o=>o.get()!==undefined)||confirm('Stop resolving? Your choices are remembered for this conflict.'))done(null)}}),ok);
+  box.append(leg,body,foot);document.body.append(box);
+  if(old.length===open.length)open.forEach((o,i)=>{if(o.get()===undefined&&old[i]!=null)o.load(old[i])});ready=true;count()})}
+async function solveFile(f){try{const c=await api('conflict?'+qs({path:R(),file:f.path}));
+  const a=await solve(c,'Already fixed: use the file as it is on disk');if(!a)return;
+  if(a==='disk'&&!confirm('Accept '+f.path+' exactly as it is on disk? Check that no conflict markers (<<<<<<<) are left in it.'))return;
+  await put('resolve',{file:f.path},JSON.stringify(a==='disk'?{key:c.key,disk:true}:{key:c.key,answer:a[f.path]}));toast('Resolved '+f.path+' ✓',2000)
+  }catch(e){toast(e.message,8000)}changes()}
+async function operation(action,op){
+  if(action==='abort'&&!confirm(`Abort the ${op}? Everything goes back to the state before it; your conflict resolutions are lost.`))return;
+  try{toast('Working…',90000);const r=await put('operation',{action});toast(action==='abort'?'Aborted ✓':r.done?`Finished ${op} ✓`:'Next step: more to resolve',3000)}catch(e){toast(e.message,10000)}changes()}
 // ---- branches ----
 async function branches(){
   bar(false);$('crumb').textContent=rname()+' · branches';main.innerHTML='<div class="empty">…</div>';
@@ -463,6 +541,6 @@ async function init(){
 $('proj').onchange=e=>{S.proj=e.target.value;localStorage.wproj=S.proj;S.dir='';S.repo='';S.file=null;tab(S.tab)};
 $('reload').onclick=()=>{S.file?openFile(S.file):render()};
 $('tFiles').onclick=()=>tab('files');$('tChanges').onclick=()=>tab('changes');$('tLog').onclick=()=>tab('log');$('tBranches').onclick=()=>tab('branches');
-addEventListener('beforeunload',e=>{if(S.edit&&$('ta')&&$('ta').value!==S.orig){e.preventDefault()}});
+addEventListener('beforeunload',e=>{if(document.querySelector('.solver')||S.edit&&$('ta')&&$('ta').value!==S.orig){e.preventDefault()}});
 init();
 </script></body></html>

@@ -176,7 +176,7 @@ def lines(repo, *args):
 
 def busy(repo):
     """Name of an unfinished git operation (started in a terminal), or None."""
-    for f, what in (("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"),
+    for f, what in (("rebase-merge", "rebase"), ("rebase-apply/applying", "am"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"),
                     ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")):
         if (repo / git(repo, "rev-parse", "--git-path", f)[1].strip()).exists():
             return what
@@ -200,6 +200,147 @@ def foreign(repo, ref, branch):
 def short_log(repo, *args):
     return [dict(zip(("id", "hash", "author", "subject"), l.split("\0"))) for l in
             lines(repo, "log", "--pretty=%H%x00%h%x00%an%x00%s", *args, "--")]
+
+
+# ---- conflicts --------------------------------------------------------------
+# A conflict is described by the index stages git reports (1 base, 2 ours, 3 theirs), no matter whether it comes from an
+# in-memory merge-tree or from an unfinished merge in the working tree. The client answers per file with {"text": ...} or {"side": ...}.
+MARK = 60  # marker length, long enough to never occur in a real file
+
+
+class Conflict(Exception):
+    def __init__(self, data):
+        self.data = data
+
+
+def parse_stages(records):
+    files = {}
+    for rec in records:
+        if rec:
+            meta, path = rec.split("\t", 1)
+            mode, oid, stage = meta.split()
+            files.setdefault(path, {})[int(stage)] = (mode, oid)
+    return files
+
+
+def blob(repo, oid):
+    r = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", oid], capture_output=True, timeout=20, env=GIT_ENV)
+    if r.returncode:
+        raise Bad(500, "cannot read file version")
+    return r.stdout
+
+
+def split_conflicts(repo, ours, base, theirs, style):
+    """Merge three blobs line by line into segments: unchanged text, or {ours, base, theirs}."""
+    r = subprocess.run(["git", "-C", str(repo), "merge-file", "-p", "--object-id", *style, f"--marker-size={MARK}",
+                        "-L", "o", "-L", "b", "-L", "t", ours, base, theirs], capture_output=True, timeout=20, env=GIT_ENV)
+    if r.returncode > 127:
+        raise ValueError
+    merged = r.stdout.decode()
+    segs, cur, part = [], [], None
+    for l in re.findall(r"[^\n]*\n|[^\n]+", merged):
+        m = l.rstrip("\r\n")
+        if part is None and m == "<" * MARK + " o":
+            if cur:
+                segs.append("".join(cur))
+            cur, part = {"ours": "", "base": "", "theirs": ""}, "ours"
+        elif part and m == "|" * MARK + " b":
+            part = "base"
+        elif part and m == "=" * MARK:
+            part = "theirs"
+        elif part and m == ">" * MARK + " t":
+            segs.append(cur)
+            cur, part = [], None
+        elif part:
+            cur[part] += l
+        else:
+            cur.append(l)
+    if cur:
+        segs.append("".join(cur))
+    return segs
+
+
+def describe(repo, path, st):
+    """One conflicted file for the client: segments (unchanged text, or {ours, base, theirs}) or, if it cannot be merged
+    line by line, only what each side is."""
+    def side(n):
+        if n not in st:
+            return "deleted"
+        return {"120000": "symlink", "160000": "submodule"}.get(st[n][0], "file") + " " + st[n][1][:7]
+
+    d = {"path": path, "ours": side(2), "theirs": side(3), "segments": None}
+    if not all(n in st and st[n][0].startswith("100") for n in (2, 3)):
+        d["reason"] = "changed on one side, deleted on the other" if (2 in st) != (3 in st) else "not a regular file"
+        return d
+    ours, theirs = blob(repo, st[2][1]), blob(repo, st[3][1])
+    base = st[1][1] if 1 in st and st[1][0].startswith("100") else run_in(repo, ["hash-object", "-w", "--stdin"], b"")
+    try:
+        if max(len(ours), len(theirs)) > MAX_FILE:
+            raise ValueError
+        if not is_text(ours) or not is_text(theirs):
+            raise ValueError
+        ours.decode(), theirs.decode()
+        segs, full = (split_conflicts(repo, st[2][1], base, st[3][1], style) for style in ([], ["--zdiff3"]))
+    except ValueError:
+        d["reason"] = "binary or too large"
+        return d
+    # the default style splits conflicts finest but lacks the base text; take that from zdiff3 where the conflicts correspond
+    a, b = ([x for x in l if isinstance(x, dict)] for l in (segs, full))
+    if len(a) == len(b) and all(x["ours"] in y["ours"] and x["theirs"] in y["theirs"] for x, y in zip(a, b)):
+        for x, y in zip(a, b):
+            x["base"] = y["base"]
+    if segs and isinstance(segs[-1], dict):  # git adds a line break before a marker; undo that for files without a final one
+        for name, data in (("ours", ours), ("theirs", theirs)):
+            if data and not data.endswith(b"\n"):
+                segs[-1][name] = re.sub(r"\r?\n\Z", "", segs[-1][name])
+    d["segments"] = segs
+    return d
+
+
+def index_resolve(repo, files, answers, env=None):
+    """Replace the conflicting entries in the index by the chosen result."""
+    info = []
+    for path, st in files.items():
+        a = answers.get(path)
+        if isinstance(a, dict) and isinstance(a.get("text"), str) and 2 in st and 3 in st:
+            mode = st[3][0] if 1 in st and st[1][0] == st[2][0] else st[2][0]
+            entry_ = (mode, run_in(repo, ["hash-object", "-w", "--stdin"], a["text"].encode()))
+        elif isinstance(a, dict) and a.get("side") in ("ours", "theirs"):
+            entry_ = st.get(2 if a["side"] == "ours" else 3)
+        else:
+            raise Bad(400, f"no resolution for {path}")
+        info.append(f"0 {'0' * len(next(iter(st.values()))[1])}\t{path}\0")
+        if entry_:
+            info.append(f"{entry_[0]} {entry_[1]}\t{path}\0")
+    run_in(repo, ["update-index", "-z", "--index-info"], "".join(info).encode(), env)
+
+
+def merge_trees(repo, base, ours, theirs, answers, labels):
+    """Merge three trees in memory. Raises Conflict unless `answers` has a resolution for exactly this conflict."""
+    code, out, err = git(repo, "merge-tree", "--write-tree", "-z", "--no-messages", f"--merge-base={base}", ours, theirs)
+    if code not in (0, 1):
+        raise Bad(500, err.strip() or "merge failed")
+    tree, *records = out.split("\0")
+    if code == 0:
+        return tree
+    files, key = parse_stages(records), f"{base}:{ours}:{theirs}"
+    if key not in answers:
+        raise Conflict({"key": key, **labels, "files": [describe(repo, p, st) for p, st in files.items()]})
+    if not isinstance(answers[key], dict):
+        raise Bad(400, "bad request")
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        run_in(repo, ["read-tree", tree], b"", env)
+        index_resolve(repo, files, answers[key], env)
+        return run_in(repo, ["write-tree"], b"", env)
+
+
+def unmerged(repo):
+    return parse_stages(git(repo, "ls-files", "-u", "-z", "--full-name")[1].split("\0"))
+
+
+def stages_key(st):
+    return " ".join(f"{n}:{m}:{o}" for n, (m, o) in sorted(st.items()))
 
 
 # ---- history rewriting ----------------------------------------------------
@@ -248,7 +389,7 @@ def rewritable(repo, head):
         raise Bad(409, "no branch is checked out (detached HEAD); check out or create a branch first")
     op = busy(repo)
     if op:
-        raise Bad(409, f"a {op} is in progress in this repository; finish or abort it in a terminal first")
+        raise Bad(409, f"a {op} is in progress in this repository; finish or abort it in the Changes tab first")
     if rev(repo, "HEAD") != full_hash(head):
         raise Bad(409, "the branch changed in the meantime; reload first")
 
@@ -269,8 +410,9 @@ def rebase_range(repo, start):
     return (first["parents"] or [None])[0], ids
 
 
-def replay(repo, base, groups):
-    """Apply groups of commits on top of base, each group becoming one commit. Returns (new head, skipped subjects)."""
+def replay(repo, base, groups, answers, onto):
+    """Apply groups of commits on top of base, each group becoming one commit. Returns (new head, skipped subjects).
+    answers: conflict resolutions by conflict key; onto: what to call the already rebuilt side of a conflict."""
     empty = lines(repo, "hash-object", "-t", "tree", "/dev/null")[0]
     tip, tip_tree, skipped = base, tree_of(repo, base, empty), []
     for g in groups:
@@ -286,14 +428,8 @@ def replay(repo, base, groups):
             if ptree == tree:
                 tree = c["tree"]
                 continue
-            code, out, err = git(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages",
-                                 f"--merge-base={ptree}", tree, c["tree"])
-            if code == 1:
-                files = ", ".join(dict.fromkeys(out.splitlines()[1:]))
-                raise Bad(409, f"Conflict in {files} when applying \"{c['msg'].splitlines()[0]}\". Nothing was changed.")
-            if code:
-                raise Bad(500, err.strip() or "merge failed")
-            tree = out.split()[0]
+            what = f"{c['id'][:7]} {c['msg'].splitlines()[0]}"
+            tree = merge_trees(repo, ptree, tree, c["tree"], answers, {"title": "applying " + what, "ours": onto, "theirs": what})
         if tree == tip_tree and not was_empty:  # its changes cancelled out
             skipped.append(msg.splitlines()[0])
             continue
@@ -659,6 +795,8 @@ class H(BaseHTTPRequestHandler):
         if rel:
             self._relpath(repo, rel)
         spec = ["--", rel] if rel else []
+        if not rel and unmerged(repo):
+            raise Bad(409, "resolve the conflicts first")  # add -A would accept files with conflict markers in them
         if not unstage:
             code, _, err = git(repo, "add", "-A", *(spec or ["--", "."]))
         elif has_head:
@@ -758,6 +896,9 @@ class H(BaseHTTPRequestHandler):
     def api_put_pull(self, q):
         repo = repo_of(q.get("path"))
         ref, has_up, remote = tracking(repo)
+        self._not_busy(repo)  # otherwise the abort below would hit a rebase started elsewhere
+        if int(self.headers.get("Content-Length") or 0):  # retry with conflict resolutions
+            return self._pull_replay(repo, ref, has_up, self._json(16 * MAX_FILE))
         if has_up:
             code, out, err = git(repo, "pull", "--rebase", timeout=90)
         else:
@@ -769,8 +910,11 @@ class H(BaseHTTPRequestHandler):
                 git(repo, "branch", f"--set-upstream-to={ref}")
         if code:
             if busy(repo) == "rebase":
-                git(repo, "rebase", "--abort")  # never leave the repo stuck mid-rebase
-                err += "\nRebase conflicted and was aborted; nothing changed. Resolve in a terminal."
+                conflict = bool(unmerged(repo))
+                if git(repo, "rebase", "--abort")[0]:  # never leave the repo stuck mid-rebase
+                    raise Bad(500, "pull stopped and could not be aborted; see the Changes tab")
+                if conflict:
+                    return self._pull_replay(repo, ref, has_up, {"head": rev(repo, "HEAD"), "onto": rev(repo, ref)})
             raise Bad(500, (err + out).strip() or "pull failed")
         return {"output": (out + err).strip()}
 
@@ -801,7 +945,9 @@ class H(BaseHTTPRequestHandler):
         files = [{"x": l[0], "y": l[1], "path": l[3:].split(" -> ")[-1]} for l in out.splitlines() if len(l) > 3]
         _, branch, _ = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
         c2, ahead, _ = git(repo, "rev-list", "--count", "@{u}..HEAD")
-        return {"repo": str(repo.relative_to(ROOT)), "branch": branch.strip(), "files": files,
+        for f in files:
+            f["conflict"] = "U" in f["x"] + f["y"] or f["x"] + f["y"] in ("AA", "DD")
+        return {"repo": str(repo.relative_to(ROOT)), "branch": branch.strip(), "files": files, "op": busy(repo),
                 "ahead": int(ahead) if c2 == 0 else None}
 
     def api_get_diff(self, q):
@@ -823,9 +969,9 @@ class H(BaseHTTPRequestHandler):
             raise Bad(500, err.strip())
         return {"diff": out[:600000]}
 
-    def _json(self):
+    def _json(self, limit=1024 * 1024):
         try:
-            d = json.loads(self._body(1024 * 1024))
+            d = json.loads(self._body(limit))
         except ValueError:
             raise Bad(400, "bad request")
         if not isinstance(d, dict):
@@ -887,8 +1033,9 @@ class H(BaseHTTPRequestHandler):
 
     def api_put_rebase(self, q):
         """Body: {head, start, groups: [{commits: [hash...], message: str|null}...] oldest first, drop: [hash...], confirm}.
-        Every commit of the range has to be named exactly once, so nothing gets lost by accident."""
-        repo, d = repo_of(q.get("path")), self._json()
+        Every commit of the range has to be named exactly once, so nothing gets lost by accident.
+        On a conflict nothing changes; the client sends the same request again with `resolutions` {key: {file: answer}}."""
+        repo, d = repo_of(q.get("path")), self._json(16 * MAX_FILE)
         groups, drop = d.get("groups"), d.get("drop", [])
         if not isinstance(groups, list) or not isinstance(drop, list):
             raise Bad(400, "bad request")
@@ -903,8 +1050,98 @@ class H(BaseHTTPRequestHandler):
             base, ids = rebase_range(repo, d.get("start"))
             if sorted([h for g in todo for h in g["commits"]] + [full_hash(h) for h in drop]) != sorted(ids):
                 raise Bad(400, "the list of commits does not match the branch; reload first")
-            new, skipped = replay(repo, base, todo)
+            try:
+                new, skipped = replay(repo, base, todo, self._answers(d), "Branch so far")
+            except Conflict as e:
+                return {"conflict": e.data}
             return {**move_branch(repo, d["head"], new, d.get("confirm") is True, "rebase"), "skipped": skipped}
+
+    # ---- conflicts of an unfinished merge/rebase in the working tree
+    def _unmerged(self, q):
+        repo, rel = repo_of(q.get("path")), q.get("file", "")
+        self._relpath(repo, rel)
+        st = unmerged(repo).get(rel)
+        if not st:
+            raise Bad(409, "this file has no conflict (any more)")
+        return repo, rel, st
+
+    def api_get_conflict(self, q):
+        repo, rel, st = self._unmerged(q)
+        op = busy(repo)
+        head = {"merge": "MERGE_HEAD", "rebase": "REBASE_HEAD", "cherry-pick": "CHERRY_PICK_HEAD", "revert": "REVERT_HEAD"}.get(op)
+        subject = git(repo, "log", "-1", "--pretty=%h %s", head, "--")[1].strip() if head else ""
+        ours = "New base" if op == "rebase" else f"Current branch ({branch_of(repo)})"
+        theirs = ("State before " if op == "revert" else "") + (subject or "Incoming changes")
+        return {"key": stages_key(st), "title": op or "conflict", "ours": ours, "theirs": theirs, "files": [describe(repo, rel, st)]}
+
+    def api_put_resolve(self, q):
+        """Body: {key, answer}, or {key, disk: true} to accept the file as it is on disk."""
+        d = self._json(8 * MAX_FILE)
+        with rewrite_lock:
+            repo, rel, st = self._unmerged(q)
+            if d.get("key") != stages_key(st):
+                raise Bad(409, "the conflict changed in the meantime; reload first")
+            if d.get("disk") is True:
+                code, _, err = git(repo, "add", "-A", "--", rel)
+                if code:
+                    raise Bad(500, err.strip() or "git add failed")
+                return {"ok": True}
+            index_resolve(repo, {rel: st}, {rel: d.get("answer")})
+            if git(repo, "ls-files", "--error-unmatch", "--", rel)[0] == 0:
+                code, _, err = git(repo, "checkout-index", "-f", "-u", "--", rel)
+                if code:
+                    raise Bad(500, err.strip() or "could not write the file")
+            else:
+                f = repo / rel
+                if f.is_symlink() or f.is_file():
+                    f.unlink()
+        return {"ok": True}
+
+    def api_put_operation(self, q):
+        """Continue or abort the unfinished merge / rebase / cherry-pick / revert."""
+        repo = repo_of(q.get("path"))
+        with rewrite_lock:
+            op = busy(repo)
+            if not op:
+                raise Bad(409, "nothing in progress")
+            if op == "am":
+                raise Bad(409, "git am is in progress; finish or abort it in a terminal")
+            if q.get("action") == "abort":
+                code, out, err = git(repo, op, "--abort", timeout=60)
+                if code:
+                    raise Bad(500, (err + out).strip() or "abort failed")
+                return {"done": True}
+            if unmerged(repo):
+                raise Bad(409, "there are unresolved conflicts")
+            code, out, err = git(repo, "-c", "core.editor=true", op, "--continue", timeout=90)
+            if code and not unmerged(repo):  # stopping at the next conflict is not an error
+                raise Bad(500, (err + out).strip() or "could not continue")
+            return {"done": not busy(repo)}
+
+    def _answers(self, d):
+        a = d.get("resolutions") or {}
+        if not isinstance(a, dict):
+            raise Bad(400, "bad request")
+        return a
+
+    def _pull_replay(self, repo, ref, has_up, d):
+        """What `pull --rebase` does, but in memory and with conflict resolutions."""
+        head, onto = full_hash(d.get("head")), full_hash(d.get("onto"))
+        with rewrite_lock:
+            rewritable(repo, head)
+            if rev(repo, ref) != onto:
+                raise Bad(409, "the remote branch changed in the meantime; pull again")
+            code, fork, _ = git(repo, "merge-base", "--fork-point", ref, "HEAD")  # skips commits dropped upstream, like git pull
+            ids = lines(repo, "rev-list", "--reverse", "--topo-order", "--no-merges", "--cherry-pick", "--right-only",
+                        f"{onto}...{head}", *(["^" + fork.strip()] if code == 0 else []), "--")
+            try:
+                new, skipped = replay(repo, onto, [{"commits": [h], "message": None} for h in ids], self._answers(d), f"Remote ({ref})")
+            except Conflict as e:
+                return {"conflict": e.data, "head": head, "onto": onto}
+            move_branch(repo, head, new, True, "pull --rebase")
+        if not has_up:
+            git(repo, "branch", f"--set-upstream-to={ref}")
+        return {"output": "", "skipped": skipped}
 
     def api_get_branches(self, q):
         repo = repo_of(q.get("path"))
@@ -951,7 +1188,7 @@ class H(BaseHTTPRequestHandler):
     def _not_busy(self, repo):
         op = busy(repo)
         if op:
-            raise Bad(409, f"a {op} is in progress in this repository; finish or abort it in a terminal first")
+            raise Bad(409, f"a {op} is in progress in this repository; finish or abort it in the Changes tab first")
 
     def api_put_checkout(self, q):
         """Check out a local branch, or with remote=1 create a local branch tracking the given remote one.
