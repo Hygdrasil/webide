@@ -155,6 +155,199 @@ def tracking(repo):
     return f"{r}/{branch_of(repo)}", False, r
 
 
+def rev(repo, name):
+    """Full hash of a commit-ish, or None."""
+    code, out, _ = git(repo, "rev-parse", "--verify", "-q", "--end-of-options", name + "^{commit}")
+    return out.strip() if code == 0 else None
+
+
+def full_hash(h):
+    if not isinstance(h, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", h):
+        raise Bad(400, "bad hash")
+    return h
+
+
+def lines(repo, *args):
+    code, out, err = git(repo, *args)
+    if code:
+        raise Bad(500, err.strip() or "git failed")
+    return out.splitlines()
+
+
+def busy(repo):
+    """Name of an unfinished git operation (started in a terminal), or None."""
+    for f, what in (("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"),
+                    ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")):
+        if (repo / git(repo, "rev-parse", "--git-path", f)[1].strip()).exists():
+            return what
+
+
+def known_locally(repo, branch):
+    """Every commit this local branch ever pointed at (its reflog)."""
+    return git(repo, "reflog", "show", "--format=%H", f"refs/heads/{branch}", "--")[1].split()
+
+
+def foreign(repo, ref, branch):
+    """Commits on ref that this branch never contained, i.e. somebody else's work rather than old versions of ours."""
+    known = known_locally(repo, branch)
+    r = subprocess.run(["git", "-C", str(repo), "rev-list", "--ignore-missing", "--stdin"], capture_output=True, timeout=20,
+                       env=GIT_ENV, input="\n".join([rev(repo, ref) or "", "^HEAD", *("^" + h for h in known)]).strip().encode())
+    if r.returncode:
+        raise Bad(500, r.stderr.decode(errors="replace").strip() or "git failed")
+    return set(r.stdout.decode().split())
+
+
+def short_log(repo, *args):
+    return [dict(zip(("id", "hash", "author", "subject"), l.split("\0"))) for l in
+            lines(repo, "log", "--pretty=%H%x00%h%x00%an%x00%s", *args, "--")]
+
+
+# ---- history rewriting ----------------------------------------------------
+# New commits are built with merge-tree / commit-tree, without touching the working tree. The branch only moves
+# once everything has applied, so a conflict or crash leaves the repo exactly as it was.
+rewrite_lock = threading.Lock()
+
+
+def run_in(repo, args, data, env=None):
+    r = subprocess.run(["git", "--no-pager", "-C", str(repo), *args], input=data, capture_output=True, timeout=30,
+                       env={**GIT_ENV, **(env or {})})
+    if r.returncode:
+        raise Bad(500, r.stderr.decode(errors="replace").strip() or "git failed")
+    return r.stdout.decode().strip()
+
+
+def commit_info(repo, h):
+    code, out, err = git(repo, "show", "-s", "--date=raw", "--encoding=UTF-8", "--format=%T%x00%P%x00%an%x00%ae%x00%ad%x00%B", h, "--")
+    if code:
+        raise Bad(400, err.strip() or "unknown commit")
+    tree, parents, an, ae, ad, msg = out.split("\0", 5)
+    return {"id": h, "tree": tree, "parents": parents.split(), "msg": msg.rstrip("\n") + "\n",
+            "env": {"GIT_AUTHOR_NAME": an, "GIT_AUTHOR_EMAIL": ae, "GIT_AUTHOR_DATE": "@" + ad}}
+
+
+def new_commit(repo, tree, parents, src, msg):
+    """Commit `tree` keeping author and date of src."""
+    sign = ["-S"] if git(repo, "config", "--type=bool", "commit.gpgsign")[1].strip() == "true" else []
+    return run_in(repo, ["commit-tree", *sign, tree, *(a for p in parents for a in ("-p", p)), "-F", "-"],
+                  msg.encode(), src["env"])
+
+
+def clean_msg(m):
+    if not isinstance(m, str) or not m.strip() or "\0" in m:
+        raise Bad(400, "empty commit message")
+    return m.replace("\r\n", "\n").strip() + "\n"
+
+
+def tree_of(repo, h, empty):
+    return lines(repo, "rev-parse", h + "^{tree}")[0] if h else empty
+
+
+def rewritable(repo, head):
+    """Check that history may be rewritten now and that the client saw the current state."""
+    if git(repo, "symbolic-ref", "-q", "HEAD")[0]:
+        raise Bad(409, "no branch is checked out (detached HEAD); check out or create a branch first")
+    op = busy(repo)
+    if op:
+        raise Bad(409, f"a {op} is in progress in this repository; finish or abort it in a terminal first")
+    if rev(repo, "HEAD") != full_hash(head):
+        raise Bad(409, "the branch changed in the meantime; reload first")
+
+
+def rebase_range(repo, start):
+    """Commits from start (inclusive) to HEAD, oldest first. Must be linear."""
+    if git(repo, "merge-base", "--is-ancestor", full_hash(start), "HEAD")[0]:
+        raise Bad(400, "commit is not part of the current branch")
+    first = commit_info(repo, start)
+    if len(first["parents"]) > 1:
+        raise Bad(400, "cannot rebase a merge commit; start at a newer commit")
+    rng = [f"{first['parents'][0]}..HEAD"] if first["parents"] else ["HEAD"]
+    if lines(repo, "rev-list", "--merges", "-1", *rng, "--"):
+        raise Bad(400, "there is a merge commit in between; start at a commit after the merge")
+    ids = lines(repo, "rev-list", "--reverse", "--topo-order", *rng, "--")
+    if len(ids) > 300:
+        raise Bad(400, f"{len(ids)} commits are too many to rebase at once (max 300)")
+    return (first["parents"] or [None])[0], ids
+
+
+def replay(repo, base, groups):
+    """Apply groups of commits on top of base, each group becoming one commit. Returns (new head, skipped subjects)."""
+    empty = lines(repo, "hash-object", "-t", "tree", "/dev/null")[0]
+    tip, tip_tree, skipped = base, tree_of(repo, base, empty), []
+    for g in groups:
+        infos = [commit_info(repo, h) for h in g["commits"]]
+        msg = g["message"] if g["message"] is not None else infos[0]["msg"]
+        if len(infos) == 1 and infos[0]["parents"] == ([tip] if tip else []) and msg == infos[0]["msg"]:
+            tip, tip_tree = infos[0]["id"], infos[0]["tree"]  # unchanged, keep the commit itself
+            continue
+        tree, was_empty = tip_tree, True
+        for c in infos:
+            ptree = tree_of(repo, c["parents"][0] if c["parents"] else None, empty)
+            was_empty = was_empty and ptree == c["tree"]
+            if ptree == tree:
+                tree = c["tree"]
+                continue
+            code, out, err = git(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                                 f"--merge-base={ptree}", tree, c["tree"])
+            if code == 1:
+                files = ", ".join(dict.fromkeys(out.splitlines()[1:]))
+                raise Bad(409, f"Conflict in {files} when applying \"{c['msg'].splitlines()[0]}\". Nothing was changed.")
+            if code:
+                raise Bad(500, err.strip() or "merge failed")
+            tree = out.split()[0]
+        if tree == tip_tree and not was_empty:  # its changes cancelled out
+            skipped.append(msg.splitlines()[0])
+            continue
+        tip, tip_tree = new_commit(repo, tree, [tip] if tip else [], infos[0], msg), tree
+    if not tip:
+        raise Bad(400, "this would remove every commit of the branch")
+    return tip, skipped
+
+
+def reword(repo, target, msg):
+    """New HEAD after changing one message. Trees stay the same, so this also works across merges."""
+    if git(repo, "merge-base", "--is-ancestor", target, "HEAD")[0]:
+        raise Bad(400, "commit is not part of the current branch")
+    c = commit_info(repo, target)
+    if msg == c["msg"]:
+        return rev(repo, "HEAD")
+    todo = lines(repo, "rev-list", "--reverse", "--topo-order", "--ancestry-path", f"{target}..HEAD", "--")
+    if len(todo) > 2000:
+        raise Bad(400, "commit is too far back in history")
+    new = {target: new_commit(repo, c["tree"], c["parents"], c, msg)}
+    for h in todo:
+        c = commit_info(repo, h)
+        new[h] = new_commit(repo, c["tree"], [new.get(p, p) for p in c["parents"]], c, c["msg"])
+    return new[rev(repo, "HEAD")]
+
+
+def move_branch(repo, old, new, confirmed, what):
+    """Point the current branch at the rewritten history. If commits that were already pushed would be replaced,
+    nothing happens until the client confirms."""
+    if new == old:
+        return {"unchanged": True}
+    try:
+        ref = tracking(repo)[0]
+    except Bad:
+        ref = None
+    replaced = short_log(repo, old, "^" + new)
+    local = set(lines(repo, "rev-list", old, "^" + new, "--not", "--remotes"))
+    pushed = [c for c in replaced if c["id"] not in local]
+    in_ref = set()
+    if ref and rev(repo, ref):
+        in_ref = {c["id"] for c in replaced} - set(lines(repo, "rev-list", old, "^" + new, "^" + rev(repo, ref)))
+    if pushed and not confirmed:
+        return {"confirm": pushed, "target": ref if in_ref else None}
+    if tree_of(repo, old, "") == tree_of(repo, new, ""):  # files are identical: index and working tree stay as they are
+        code, _, err = git(repo, "update-ref", "-m", f"webide: {what}", "HEAD", new, old)
+    else:
+        if git(repo, "diff", "--cached", "--quiet")[0]:
+            raise Bad(409, "you have staged changes; commit or unstage them first")
+        code, _, err = git(repo, "reset", "-q", "--keep", new)  # refuses to overwrite uncommitted changes
+    if code:
+        raise Bad(409, (err.strip() or "git failed") + "\nNothing was changed.")
+    return {"old": old[:9], "head": new[:9], "force": bool(in_ref)}
+
+
 def good_name(name):
     if not name or any(c in name for c in "/\\\0") or name in (".", "..") or len(name.encode()) > 240:
         raise Bad(400, "bad name")
@@ -514,12 +707,21 @@ class H(BaseHTTPRequestHandler):
     def api_get_outgoing(self, q):
         repo = repo_of(q.get("path"))
         ref, has_up, remote = tracking(repo)
+        lost, tip = [], None
+        if rev(repo, ref) and lines(repo, "rev-list", "-1", f"HEAD..{ref}"):  # diverged: a plain push would be rejected
+            code, out, err = git(repo, "fetch", "-q", remote, timeout=90)  # judge by what is on the remote right now
+            if code:
+                raise Bad(500, (err + out).strip() or "fetch failed")
+            tip = rev(repo, ref)
+            other = foreign(repo, ref, branch_of(repo))
+            lost = [{**c, "foreign": c["id"] in other} for c in short_log(repo, f"HEAD..{ref}")]
         rng = "@{u}..HEAD" if has_up else ("-10" if git(repo, "rev-parse", "--verify", "-q", ref)[0] else ref + "..HEAD")
         _, out, _ = git(repo, "log", "--pretty=%h\t%s", rng)
         commits = [dict(zip(("hash", "subject"), l.split("\t", 1))) for l in out.splitlines()]
         stat = git(repo, "diff", "--stat", rng.replace("..HEAD", "...HEAD"))[1] if ".." in rng else ""
         return {"branch": branch_of(repo), "upstream": ref if has_up else None, "target": ref,
-                "remote": remotes(repo).get(remote, ""), "commits": commits, "stat": stat}
+                "remote": remotes(repo).get(remote, ""), "commits": commits, "stat": stat,
+                "lost": lost, "tip": tip}
 
     def api_put_remote(self, q):
         """Add a remote (used when push/pull find none configured)."""
@@ -548,7 +750,9 @@ class H(BaseHTTPRequestHandler):
             _, out, _ = git(repo, "log", "--pretty=%h\t%an\t%s", f"HEAD..{ref}")
             commits = [dict(zip(("hash", "author", "subject"), l.split("\t", 2))) for l in out.splitlines()]
             stat = git(repo, "diff", "--stat", f"HEAD...{ref}")[1]
-        return {"upstream": ref, "has_upstream": has_up, "exists": exists, "commits": commits, "stat": stat,
+        # everything incoming was in this branch before: old versions of commits that were rewritten here
+        rewritten = bool(commits) and not foreign(repo, ref, branch_of(repo))
+        return {"upstream": ref, "has_upstream": has_up, "exists": exists, "commits": commits, "stat": stat, "rewritten": rewritten,
                 "dirty": bool(git(repo, "status", "--porcelain", "-uno")[1].strip())}
 
     def api_put_pull(self, q):
@@ -564,7 +768,7 @@ class H(BaseHTTPRequestHandler):
             if code == 0:
                 git(repo, "branch", f"--set-upstream-to={ref}")
         if code:
-            if (repo / ".git" / "rebase-merge").exists() or (repo / ".git" / "rebase-apply").exists():
+            if busy(repo) == "rebase":
                 git(repo, "rebase", "--abort")  # never leave the repo stuck mid-rebase
                 err += "\nRebase conflicted and was aborted; nothing changed. Resolve in a terminal."
             raise Bad(500, (err + out).strip() or "pull failed")
@@ -573,7 +777,18 @@ class H(BaseHTTPRequestHandler):
     def api_put_push(self, q):
         repo = repo_of(q.get("path"))
         ref, has_up, remote = tracking(repo)
-        code, out, err = git(repo, "push", *([] if has_up else ["-u", remote, "HEAD"]), timeout=90)
+        args = [] if has_up else ["-u", remote, "HEAD"]
+        if q.get("force") == "1":
+            # only overwrite exactly the state the user was shown; anything pushed since then makes git refuse
+            if git(repo, "symbolic-ref", "-q", "HEAD")[0]:
+                raise Bad(409, "no branch is checked out")
+            dst = "refs/heads/" + ref[len(remote) + 1:]
+            args = [f"--force-with-lease={dst}:{full_hash(q.get('expect'))}", *([] if has_up else ["-u"]), remote, f"HEAD:{dst}"]
+        code, out, err = git(repo, "push", *args, timeout=90)
+        if code and "stale info" in err:
+            raise Bad(409, "The remote branch changed in the meantime. Nothing was pushed; try again to see the new state.")
+        if code and ("non-fast-forward" in err or "fetch first" in err):
+            raise Bad(409, "Rejected: the remote has commits you don't have. Pull first.")
         if code:
             raise Bad(500, (err + out).strip() or "push failed")
         return {"output": (err + out).strip()}
@@ -608,10 +823,159 @@ class H(BaseHTTPRequestHandler):
             raise Bad(500, err.strip())
         return {"diff": out[:600000]}
 
-    def api_get_log(self, q):
+    def _json(self):
+        try:
+            d = json.loads(self._body(1024 * 1024))
+        except ValueError:
+            raise Bad(400, "bad request")
+        if not isinstance(d, dict):
+            raise Bad(400, "bad request")
+        return d
+
+    def api_get_graph(self, q):
+        """Commits, children before parents, with parent links and the refs pointing at them."""
         repo = repo_of(q.get("path"))
-        _, out, _ = git(repo, "log", "-30", "--pretty=%h\t%an\t%ar\t%s")
-        return [dict(zip(("hash", "author", "when", "subject"), l.split("\t", 3))) for l in out.splitlines()]
+        try:
+            limit = max(1, min(int(q.get("limit", 200)), 5000))
+        except ValueError:
+            raise Bad(400, "bad limit")
+        head = rev(repo, "HEAD")
+        code, sym, _ = git(repo, "symbolic-ref", "-q", "--short", "HEAD")
+        res = {"head": head, "branch": sym.strip() if code == 0 else None, "commits": [], "more": False}
+        what = (["--branches", "--remotes", "--tags"] if q.get("all") == "1" else []) + (["HEAD"] if head else [])
+        if not what:
+            return res
+        refs = {}
+        for l in lines(repo, "for-each-ref", "--format=%(objectname)%00%(*objectname)%00%(refname)%00%(symref)",
+                       "refs/heads", "refs/remotes", "refs/tags"):
+            h, peeled, name, link = l.split("\0")
+            if link:  # origin/HEAD
+                continue
+            _, kind, short = name.split("/", 2)
+            refs.setdefault(peeled or h, []).append({"type": kind, "name": short})
+        local = set(lines(repo, "rev-list", *what, "--not", "--remotes"))
+        out = lines(repo, "log", "--date-order", f"-{limit + 1}", "--pretty=%H%x00%h%x00%P%x00%an%x00%ar%x00%s", *what, "--")
+        mine = {head}  # commits of the current branch: only these can be rewritten
+        for l in out[:limit]:
+            h, short, parents, author, when, subject = l.split("\0")
+            parents = parents.split()
+            if h in mine:
+                mine.update(parents)
+            res["commits"].append({"id": h, "hash": short, "parents": parents, "author": author, "when": when, "subject": subject,
+                                   "refs": refs.get(h, []), "mine": h in mine, "pushed": h not in local})
+        res["more"] = len(out) > limit
+        return res
+
+    def api_get_message(self, q):
+        repo = repo_of(q.get("path"))
+        return {"message": commit_info(repo, full_hash(q.get("hash")))["msg"], "head": rev(repo, "HEAD")}
+
+    def api_put_reword(self, q):
+        repo, d = repo_of(q.get("path")), self._json()
+        with rewrite_lock:
+            rewritable(repo, d.get("head"))
+            new = reword(repo, full_hash(d.get("hash")), clean_msg(d.get("message")))
+            return move_branch(repo, d["head"], new, d.get("confirm") is True, "reword")
+
+    def api_get_range(self, q):
+        """Commits an interactive rebase starting at `hash` would work on, oldest first, with full messages."""
+        repo = repo_of(q.get("path"))
+        head = rev(repo, "HEAD")
+        _, ids = rebase_range(repo, q.get("hash"))
+        local = set(lines(repo, "rev-list", "HEAD", "--not", "--remotes"))
+        return {"head": head, "commits": [{"id": h, "hash": h[:7], "message": commit_info(repo, h)["msg"], "pushed": h not in local} for h in ids]}
+
+    def api_put_rebase(self, q):
+        """Body: {head, start, groups: [{commits: [hash...], message: str|null}...] oldest first, drop: [hash...], confirm}.
+        Every commit of the range has to be named exactly once, so nothing gets lost by accident."""
+        repo, d = repo_of(q.get("path")), self._json()
+        groups, drop = d.get("groups"), d.get("drop", [])
+        if not isinstance(groups, list) or not isinstance(drop, list):
+            raise Bad(400, "bad request")
+        todo = []
+        for g in groups:
+            if not isinstance(g, dict) or not isinstance(g.get("commits"), list) or not g["commits"]:
+                raise Bad(400, "bad request")
+            m = g.get("message")
+            todo.append({"commits": [full_hash(h) for h in g["commits"]], "message": None if m is None else clean_msg(m)})
+        with rewrite_lock:
+            rewritable(repo, d.get("head"))
+            base, ids = rebase_range(repo, d.get("start"))
+            if sorted([h for g in todo for h in g["commits"]] + [full_hash(h) for h in drop]) != sorted(ids):
+                raise Bad(400, "the list of commits does not match the branch; reload first")
+            new, skipped = replay(repo, base, todo)
+            return {**move_branch(repo, d["head"], new, d.get("confirm") is True, "rebase"), "skipped": skipped}
+
+    def api_get_branches(self, q):
+        repo = repo_of(q.get("path"))
+        fmt = "%(refname)%00%(objectname:short)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(HEAD)%00%(symref)%00%(committerdate:relative)%00%(contents:subject)"
+        local, remote = [], []
+        for l in lines(repo, "for-each-ref", "--sort=-committerdate", "--format=" + fmt, "refs/heads", "refs/remotes"):
+            name, h, up, track, cur, link, when, subject = l.split("\0")
+            if link:
+                continue
+            b = {"name": name.split("/", 2)[2], "hash": h, "when": when, "subject": subject}
+            if name.startswith("refs/heads/"):
+                local.append({**b, "upstream": up, "track": track, "current": cur == "*"})
+            else:
+                remote.append(b)
+        code, sym, _ = git(repo, "symbolic-ref", "-q", "--short", "HEAD")
+        return {"current": sym.strip() if code == 0 else None, "local": local, "remote": remote, "remotes": list(remotes(repo))}
+
+    def api_put_fetch(self, q):
+        repo = repo_of(q.get("path"))
+        if not remotes(repo):
+            raise Bad(428, "no remote")
+        code, out, err = git(repo, "fetch", "-q", "--all", timeout=90)
+        if code:
+            raise Bad(500, (err + out).strip() or "fetch failed")
+        return {"ok": True}
+
+    def api_put_branch(self, q):
+        """Create a branch at `from` (default HEAD) and optionally check it out."""
+        repo, name = repo_of(q.get("path")), q.get("name", "").strip()
+        if name.startswith("-") or name == "HEAD" or git(repo, "check-ref-format", "refs/heads/" + name)[0]:
+            raise Bad(400, "invalid branch name")
+        if git(repo, "show-ref", "--verify", "-q", "refs/heads/" + name)[0] == 0:
+            raise Bad(409, f"branch {name} already exists")
+        at = rev(repo, q.get("from") or "HEAD")
+        if not at:
+            raise Bad(400, "start point not found (no commits yet?)")
+        self._not_busy(repo)
+        co = q.get("checkout") == "1"
+        code, _, err = git(repo, *(["switch", "-q", "--no-track", "-c"] if co else ["branch", "--no-track"]), name, at, timeout=60)
+        if code:
+            raise Bad(409, err.strip() or "could not create branch")
+        return {"ok": True}
+
+    def _not_busy(self, repo):
+        op = busy(repo)
+        if op:
+            raise Bad(409, f"a {op} is in progress in this repository; finish or abort it in a terminal first")
+
+    def api_put_checkout(self, q):
+        """Check out a local branch, or with remote=1 create a local branch tracking the given remote one.
+        Git itself refuses if uncommitted changes would be overwritten."""
+        repo, name = repo_of(q.get("path")), q.get("name", "")
+        full = ("refs/remotes/" if q.get("remote") == "1" else "refs/heads/") + name
+        if name.startswith("-") or git(repo, "show-ref", "--verify", "-q", full)[0]:
+            raise Bad(404, "branch not found")
+        self._not_busy(repo)
+        local = name
+        if q.get("remote") == "1":
+            r = max((r for r in remotes(repo) if name.startswith(r + "/")), key=len, default=None)
+            if not r:
+                raise Bad(400, "unknown remote")
+            local = name[len(r) + 1:]
+            if git(repo, "show-ref", "--verify", "-q", "refs/heads/" + local)[0] == 0:
+                raise Bad(409, f"local branch {local} already exists")
+            args = ["-c", local, "--track", full]
+        else:
+            args = [name]
+        code, _, err = git(repo, "switch", "-q", *args, timeout=60)
+        if code:
+            raise Bad(409, err.strip() or "checkout failed")
+        return {"branch": local}
 
     def api_get_show(self, q):
         repo = repo_of(q.get("path"))

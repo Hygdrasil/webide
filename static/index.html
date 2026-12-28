@@ -15,7 +15,7 @@ header select{flex:1;min-width:0}
 button.p{background:var(--acc);border-color:var(--acc);color:#fff}
 button[hidden]{display:none}
 nav{display:flex;border-bottom:1px solid var(--bd)}
-nav button{flex:1;border:0;border-radius:0;background:none;border-bottom:3px solid transparent}
+nav button{flex:1;padding:.55rem .2rem;border:0;border-radius:0;background:none;border-bottom:3px solid transparent}
 nav button.on{border-bottom-color:var(--acc)}
 #crumb{padding:.5rem .75rem;color:var(--mut);font-size:.9rem;overflow-x:auto;white-space:nowrap}
 #crumb a{color:var(--acc);cursor:pointer}
@@ -50,11 +50,18 @@ textarea{width:100%;height:100%;border:0;outline:0;resize:none;background:var(--
 .tools{display:flex;gap:.5rem;padding:.5rem;border-bottom:1px solid var(--bd)}
 .tools button{flex:1;white-space:nowrap;padding:.55rem .3rem;font-size:.9rem}
 .tools select{flex:1;min-width:0;font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:.55rem;min-height:44px}
+.row.gr{padding:0 .5rem 0 .3rem;height:58px;gap:.4rem}.gr svg{flex:none}.gr>.gt:first-child{padding-left:.6rem}.gt{flex:1;min-width:0}
+.gn,.gs{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gs{color:var(--mut);font-size:.78rem;margin-top:.15rem}
+.ref{border:1px solid var(--bd);border-radius:6px;padding:0 .35rem;margin-right:.3rem;color:var(--fg)}.ref.heads{border-color:#3fb950}.ref.remotes{border-color:var(--acc)}.ref.tags{border-color:#d29922}.ref.cur{background:#238636;color:#fff}
+.rb{border-bottom:1px solid var(--bd);padding:.5rem .6rem 0}.rb .tools{border:0;padding:.4rem 0 .5rem}.rb .tools button{flex:none;min-width:44px}.rb.drop .gn{text-decoration:line-through;color:var(--mut)}.rb.squash,.rb.fixup{padding-left:1.6rem;border-left:3px solid var(--acc)}
+.hint{color:var(--mut);font-size:.85rem;padding:.4rem .6rem}.warn{border:1px solid #d29922;background:#d2992222;border-radius:8px;padding:.6rem;margin-bottom:.6rem}.warn.bad{border-color:#f85149;background:#f8514922}
+button.dng{background:#da3633;border-color:#da3633;color:#fff}button:disabled{opacity:.4}
+.in{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:.6rem;font:14px ui-monospace,monospace}.chk{display:flex;align-items:center;gap:.5rem;min-height:44px}
 .empty{padding:2rem;text-align:center;color:var(--mut)}
 @media (prefers-color-scheme:light){:root{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bd:#d0d7de;--card:#f6f8fa;--add:#aceebb88;--del:#ffcecb88;--addw:#8ee6a3;--delw:#ffb3ae}}
 </style></head><body>
 <header><select id="proj" aria-label="project"></select><button id="reload" title="reload">⟳</button></header>
-<nav><button id="tFiles" class="on">Files</button><button id="tChanges">Changes</button><button id="tLog">History</button></nav>
+<nav><button id="tFiles" class="on">Files</button><button id="tChanges">Changes</button><button id="tLog">History</button><button id="tBranches">Branches</button></nav>
 <div id="crumb"></div>
 <main id="main"></main>
 <div id="bar" hidden><span class="t" id="bt"></span><button id="bPrev" class="s" title="previous file">‹</button><button id="bNext" class="s" title="next file">›</button><button id="bDl" class="s" title="download">⬇</button><button id="bBack">← Back</button><button id="bEdit">Edit</button><button id="bSave" class="p" hidden>Save</button></div>
@@ -84,8 +91,8 @@ $('fi').onchange=async e=>{const fl=[...e.target.files];e.target.value='';let n=
     try{await upOne(f,'');n++}catch(x){if(x.message!=='exists')throw x;if(confirm(f.name+' exists. Overwrite?')){await upOne(f,'1');n++}}}
     toast(n+' file(s) uploaded ✓',2500)}catch(x){toast('Upload failed: '+x.message,6000)}
   if(S.tab==='files'&&!S.file)files()};
-function tab(t){S.tab=t;S.file=null;S.edit=false;for(const [k,id] of [['files','tFiles'],['changes','tChanges'],['log','tLog']])$(id).classList.toggle('on',k===t);render()}
-function render(){ if(!S.proj)return; if(S.psel!==undefined)refreshProj(); ({files:files,changes:changes,log:log})[S.tab]() }
+function tab(t){S.tab=t;S.file=null;S.edit=false;for(const [k,id] of [['files','tFiles'],['changes','tChanges'],['log','tLog'],['branches','tBranches']])$(id).classList.toggle('on',k===t);render()}
+function render(){ if(!S.proj)return; if(S.psel!==undefined)refreshProj(); ({files:files,changes:changes,log:log,branches:branches})[S.tab]() }
 function crumb(){const parts=S.dir?S.dir.split('/'):[];let h=`<a data-d="">${esc(S.proj)}</a>`,acc='';
   for(const p of parts){acc+=(acc?'/':'')+p;h+=` / <a data-d="${esc(acc)}">${esc(p)}</a>`}
   $('crumb').innerHTML=h;$('crumb').querySelectorAll('a').forEach(a=>a.onclick=()=>{S.file=null;S.dir=a.dataset.d;files()})}
@@ -207,8 +214,8 @@ function diffLines(ls){const out=ls.map(l=>`<span class="d ${dcls(l)}">${esc(l)|
   return '<pre>'+out.join('')+'</pre>'}
 function diffHTML(t){if(!t.trim())return '<div class="empty">no differences</div>';return diffLines(t.split('\n'))}
 main.addEventListener('click',e=>{const f=e.target.closest('.fo');if(f&&e.target.tagName==='B')f.replaceWith(f.lastChild.textContent)});
-function modal(title,body,ok){return new Promise(res=>{const m=document.createElement('div');m.className='modal';
-  m.innerHTML=`<div><b>${esc(title)}</b><div class="mb"></div><div class="tools" style="padding:0;border:0"><button class="c">Cancel</button><button class="p k">${esc(ok)}</button></div></div>`;
+function modal(title,body,ok,danger){return new Promise(res=>{const m=document.createElement('div');m.className='modal';
+  m.innerHTML=`<div><b>${esc(title)}</b><div class="mb"></div><div class="tools" style="padding:0;border:0"><button class="c">Cancel</button><button class="${danger?'dng':'p'} k">${esc(ok)}</button></div></div>`;
   m.querySelector('.mb').append(body);document.body.append(m);
   const done=v=>{m.remove();res(v)};m.querySelector('.c').onclick=()=>done(false);m.querySelector('.k').onclick=()=>done(true);
   const ta=m.querySelector('textarea');if(ta)ta.focus()})}
@@ -233,18 +240,29 @@ async function pullGo(){
     if(!o.exists)return toast(o.upstream+" doesn't exist on the remote yet — push first",6000);
     if(!o.commits.length)return toast('Already up to date');
     const w=document.createElement('div');
+    if(o.rewritten)w.append(el('div',{className:'warn',textContent:'⚠ These are the old versions of commits you rewrote or removed here. Pulling brings them back. To publish your rewritten history, cancel and use Push (force push).'}));
     w.append(mkpre(`${o.upstream}\n`+(o.dirty?'⚠ You have uncommitted changes; rebase pull will refuse until you commit or stash them.\n':'')+'\n'+o.commits.map(c=>`${c.hash} ${c.subject} (${c.author})`).join('\n')+(o.stat?'\n\n'+o.stat:'')));
     if(!await modal(`Pull ${o.commits.length} commit(s) (rebase)?`,w,'Pull'))return;
     toast('Pulling…',90000);await put('pull',{});toast('Pulled ✓',2500);changes()
   }catch(e){if(e.message==='no remote')throw e;toast(e.message,10000)}}
+async function forcePush(o){const f=o.lost.filter(c=>c.foreign),w=el('div',{}),row=c=>`${c.hash} ${c.subject} (${c.author})`;
+  w.append(el('div',{className:'warn',textContent:`⚠ ${o.branch} and ${o.target} have diverged, so a normal push is not possible. A force push replaces the remote branch and removes the ${o.lost.length} commit(s) below from it.`}));
+  if(f.length)w.append(el('div',{className:'warn bad',textContent:`‼ ${f.length} of them were never in your local branch, so they are probably someone else's work and would be LOST. Cancel and Pull first unless you are sure.`}),mkpre(f.map(row).join('\n')));
+  const old=o.lost.filter(c=>!c.foreign);
+  if(old.length)w.append(el('b',{textContent:'Removed from remote (old versions):'}),mkpre(old.map(row).join('\n')));
+  w.append(el('b',{textContent:'Pushed instead:'}),mkpre(o.commits.map(c=>c.hash+' '+c.subject).join('\n')||'(nothing new, the remote branch is only shortened)'));
+  if(!await modal(`Force push to ${o.target}?`,w,'Force push',true))return toast('Not pushed',2500);
+  if(f.length&&!confirm(`Really delete ${f.length} commit(s) you never had locally from ${o.target}?`))return toast('Not pushed',2500);
+  toast('Force pushing…',90000);await put('push',{force:'1',expect:o.tip});toast('Force pushed ✓',4000);refreshProj();render()}
 async function pushGo(){
   try{const o=await api('outgoing?'+qs({path:R()}));
+    if(o.lost.length)return await forcePush(o);
     if(o.upstream&&!o.commits.length)return toast('Nothing to push');
     const w=document.createElement('div');
     w.append(mkpre(`${o.branch} → ${o.upstream||o.target+' (new upstream)'}\n${o.remote}\n\n`+
       (o.upstream?'':'Last commits:\n')+o.commits.map(c=>c.hash+' '+c.subject).join('\n')+(o.stat?'\n\n'+o.stat:'')));
     if(!await modal(`Push ${o.commits.length} commit(s)?`,w,'Push'))return;
-    toast('Pushing…',90000);const r=await put('push',{});toast('Pushed ✓ '+r.output.split('\n').pop(),4000);changes()
+    toast('Pushing…',90000);const r=await put('push',{});toast('Pushed ✓ '+r.output.split('\n').pop(),4000);render()
   }catch(e){if(e.message==='no remote')throw e;toast(e.message,10000)}}
 async function withRemote(fn){
   try{await fn();return}catch(e){if(e.message!=='no remote')return toast(e.message,10000)}
@@ -306,15 +324,133 @@ async function showDiff(o,title,i){
   try{const d=await api('diff?'+qs({path:R(),...o}));main.innerHTML=diffHTML(d.diff);main.scrollTop=0;bar(true,title);setEdit(false,true);
     if(i!=null)setNav(S.chgs.length,i,j=>showDiff(S.chgs[j].o,S.chgs[j].title,j));
     $('bBack').onclick=()=>{bar(false);changes()}}catch(e){toast(e.message)}}
+// ---- history: commit graph, rename, squash, interactive rebase ----
+const el=(tag,o={},...kids)=>{const e=Object.assign(document.createElement(tag),o);e.append(...kids);return e};
+const LANE=['#2f81f7','#3fb950','#db6d28','#a371f7','#f85149','#39c5cf','#d29922','#db61a2'],LW=13,RH=58;
+function lanes(cs){// -> per commit: column and line segments [x1,x2,colour,lower half?]
+  let L=[],w=1;const out=cs.map(c=>{const seg=[];let col=L.indexOf(c.id);
+    if(col<0){col=L.indexOf(null);if(col<0)col=L.length}
+    L.forEach((h,i)=>{if(h)seg.push([i,h===c.id?col:i,i,0])});
+    const next=L.map(h=>h===c.id?null:h);while(next.length<=col)next.push(null);
+    next.forEach((h,i)=>{if(h)seg.push([i,i,i,1])});
+    c.parents.forEach((p,n)=>{let i=next.indexOf(p);
+      if(i<0){i=n===0?col:next.findIndex((h,k)=>h===null&&k!==col);if(i<0)i=next.length;next[i]=p}
+      seg.push([col,i,n===0&&i===col?col:i,1])});
+    while(next.length&&next[next.length-1]===null)next.pop();
+    w=Math.max(w,L.length,next.length,col+1);L=next;return{col,seg}});
+  return{rows:out,w:Math.min(w,12)}}
+function laneSvg(r,w,c){const x=i=>i*LW+LW/2+2,m=RH/2,col=i=>LANE[i%LANE.length];
+  const p=r.seg.map(([a,b,k,low])=>{const y=low?m:0,z=low?RH:m;
+    return `<path d="M${x(a)} ${y}${a===b?`V${z}`:`C${x(a)} ${(y+z)/2} ${x(b)} ${(y+z)/2} ${x(b)} ${z}`}" stroke="${col(k)}" fill="none" stroke-width="2"/>`}).join('');
+  return `<svg width="${w*LW+4}" height="${RH}" aria-hidden="true">${p}<circle cx="${x(r.col)}" cy="${m}" r="4.5" stroke="${col(r.col)}" stroke-width="2" fill="${c.pushed?col(r.col):'var(--bg)'}"/></svg>`}
 async function log(){
   bar(false);$('crumb').textContent=rname()+' · history';main.innerHTML='<div class="empty">…</div>';
   try{const rb=await repoBar();if(rb===null){main.innerHTML='<div class="empty">no git repository in this project</div>';return}
-    const l=await api('log?'+qs({path:R()}));main.innerHTML=rb;bindRepo(log);
-    for(const c of l){const r=document.createElement('div');r.className='row';
-      r.innerHTML=`<span class="st">${esc(c.hash)}</span><span>${esc(c.subject)}</span><small>${esc(c.when)}</small>`;
-      r.onclick=async()=>{try{const d=await api('show?'+qs({path:R(),hash:c.hash}));main.innerHTML=diffHTML(d.diff);bar(true,c.hash+' '+c.subject);setEdit(false,true);$('bBack').onclick=()=>{bar(false);log()}}catch(e){toast(e.message)}};
-      main.append(r)}
+    const key=R();if(S.gkey!==key){S.gkey=key;S.glim=200}
+    const all=localStorage.wall!=='0',g=await api('graph?'+qs({path:key,limit:S.glim,all:all?'1':''}));
+    if(S.tab!=='log'||R()!==key)return;
+    S.graph=g;$('crumb').textContent=`${rname()} · ${g.branch||'detached HEAD'} · ○ not pushed`;
+    main.innerHTML=rb;bindRepo(()=>{S.glim=200;log()});
+    const t=el('button',{textContent:all?'Showing: all branches':'Showing: current branch',onclick:()=>{localStorage.wall=all?'0':'1';log()}});
+    main.append(el('div',{className:'tools'},t));
+    if(!g.commits.length)main.append(el('div',{className:'empty',textContent:'no commits yet'}));
+    const {rows,w}=lanes(g.commits);
+    g.commits.forEach((c,i)=>{const r=el('div',{className:'row gr'});r.innerHTML=laneSvg(rows[i],w,c);
+      const sub=el('div',{className:'gs'});
+      if(c.id===g.head&&!g.branch)sub.append(el('span',{className:'ref cur',textContent:'HEAD'}));
+      for(const f of c.refs)sub.append(el('span',{className:'ref '+f.type+(f.type==='heads'&&f.name===g.branch?' cur':''),textContent:(f.type==='tags'?'🏷 ':'')+f.name}));
+      sub.append(`${c.hash} · ${c.author} · ${c.when}`);
+      r.append(el('div',{className:'gt'},el('div',{className:'gn',textContent:c.subject}),sub),
+        el('button',{textContent:'⋯',title:'commit actions',onclick:e=>{e.stopPropagation();commitMenu(c)}}));
+      r.onclick=()=>showCommit(c);main.append(r)});
+    if(g.more)main.append(el('div',{className:'tools'},el('button',{textContent:'Load more',onclick:async()=>{const y=main.scrollTop;S.glim=Math.min(S.glim*2,5000);await log();main.scrollTop=y}})));
   }catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
+async function showCommit(c){const y=main.scrollTop;
+  try{const d=await api('show?'+qs({path:R(),hash:c.id}));main.innerHTML=diffHTML(d.diff);main.scrollTop=0;bar(true,c.hash+' '+c.subject);setEdit(false,true);
+    $('bBack').onclick=async()=>{bar(false);await log();main.scrollTop=y}}catch(e){toast(e.message)}}
+function menu(title,items){const m=el('div',{className:'modal'}),d=el('div',{},el('b',{textContent:title}));
+  for(const [label,fn] of [...items.filter(Boolean),['Cancel']])d.append(el('button',{textContent:label,onclick:async()=>{m.remove();if(fn)try{await fn()}catch(e){toast(e.message,10000)}}}));
+  m.onclick=e=>{if(e.target===m)m.remove()};m.append(d);document.body.append(m)}
+function commitMenu(c){const one=c.parents.length===1,mrg=c.parents.length>1;
+  menu(c.hash+' '+c.subject,[['👁 Show changes',()=>showCommit(c)],
+    c.mine&&['✏️ Rename (edit message)',()=>rename(c)],
+    c.mine&&one&&['🗜 Squash into previous commit',()=>squash(c,false)],
+    c.mine&&!mrg&&c.id!==S.graph.head&&['🗜 Squash all newer commits into this one',()=>squash(c,true)],
+    c.mine&&!mrg&&['🔀 Interactive rebase from here',()=>rebaseView(c)],
+    ['🌿 New branch from here',()=>newBranch(c.id,c.hash+' '+c.subject)]])}
+async function askMsg(title,text,ok){const ta=el('textarea',{rows:8,value:text});
+  for(;;){if(!await modal(title,ta,ok))return null;if(ta.value.trim())return ta.value;toast('The message must not be empty')}}
+// send a rewrite; the server asks back before replacing commits that are already pushed
+async function rewrite(op,body){
+  toast('Rewriting…',60000);let r=await put(op,{},JSON.stringify(body));
+  if(r.confirm){$('msg').style.display='none';
+    const w=el('div',{},el('div',{className:'warn',textContent:r.target
+      ?`⚠ ${r.confirm.length} of the commits this replaces are already pushed. Afterwards ${r.target} only accepts a FORCE PUSH, and anyone who already pulled these commits has to realign their copy.`
+      :`⚠ ${r.confirm.length} of the commits this replaces are already on a remote (another branch). This branch will no longer share them.`}),
+      mkpre(r.confirm.map(c=>c.hash+' '+c.subject).join('\n')));
+    if(!await modal('Rewrite pushed history?',w,'Rewrite anyway',true)){toast('Cancelled, nothing changed');return false}
+    toast('Rewriting…',60000);r=await put(op,{},JSON.stringify({...body,confirm:true}))}
+  if(r.unchanged)toast('Nothing to change');
+  else toast(`Done ✓ ${r.old} → ${r.head} (old state stays in the reflog)`+(r.skipped&&r.skipped.length?'\nDropped because empty: '+r.skipped.join(', '):''),6000);
+  refreshProj();await log();
+  if(r.force)await doPush();
+  return true}
+async function rename(c){const o=await api('message?'+qs({path:R(),hash:c.id}));
+  const m=await askMsg('Rename '+c.hash,o.message.trimEnd(),'Rename');if(m!==null)await rewrite('reword',{head:o.head,hash:c.id,message:m})}
+async function squash(c,newer){const start=newer?c.id:c.parents[0],o=await api('range?'+qs({path:R(),hash:start}));
+  const n=newer?o.commits.length:2,sq=o.commits.slice(0,n);
+  const m=await askMsg(`Squash ${n} commits into one`,sq.map(x=>x.message.trimEnd()).join('\n\n'),'Squash');if(m===null)return;
+  await rewrite('rebase',{head:o.head,start,drop:[],groups:[{commits:sq.map(x=>x.id),message:m},...o.commits.slice(n).map(x=>({commits:[x.id],message:null}))]})}
+const ACT={pick:'pick (keep)',reword:'reword (new message)',squash:'squash into older ↓',fixup:'fixup into older ↓ (drop message)',drop:'drop (delete)'};
+async function rebaseView(c){const o=await api('range?'+qs({path:R(),hash:c.id}));
+  const it=o.commits.reverse().map(x=>({...x,act:'pick'}));// newest on top, like the history
+  const draw=()=>{const y=main.scrollTop;main.innerHTML='';
+    main.append(el('div',{className:'tools'},el('button',{textContent:'Cancel',onclick:log}),el('button',{className:'p',textContent:'Start rebase',onclick:go})),
+      el('div',{className:'hint',textContent:'Newest commit on top. Use ↑ ↓ to reorder.'}));
+    it.forEach((x,i)=>{const s=el('select',{onchange:()=>{x.act=s.value;draw()}},...Object.entries(ACT).map(([v,t])=>el('option',{value:v,textContent:t,selected:v===x.act})));
+      const mv=(d,t)=>el('button',{textContent:t,title:d<0?'move up':'move down',disabled:!it[i+d],onclick:()=>{[it[i],it[i+d]]=[it[i+d],it[i]];draw()}});
+      main.append(el('div',{className:'rb '+x.act},el('div',{className:'gn',textContent:(x.pushed?'':'○ ')+x.hash+' '+x.message.split('\n')[0]}),
+        el('div',{className:'tools'},s,mv(-1,'↑'),mv(1,'↓'))))});
+    main.scrollTop=y};
+  const go=async()=>{try{const groups=[],drop=[];
+    for(const x of [...it].reverse()){
+      if(x.act==='drop')drop.push(x.id);
+      else if(x.act==='squash'||x.act==='fixup'){const g=groups.at(-1);if(!g)return toast(`${x.hash}: there is no older commit in the list to ${x.act} into`,5000);
+        g.commits.push(x.id);if(x.act==='squash'){g.ask=true;g.msgs.push(x.message.trimEnd())}}
+      else groups.push({commits:[x.id],msgs:[x.message.trimEnd()],ask:x.act==='reword'})}
+    if(drop.length&&!confirm(`Delete ${drop.length} commit(s) and their changes from this branch?`))return;
+    for(const g of groups){g.message=null;if(g.ask){g.message=await askMsg(g.commits.length>1?`Message for ${g.commits.length} squashed commits`:'New message',g.msgs.join('\n\n'),'OK');if(g.message===null)return}}
+    await rewrite('rebase',{head:o.head,start:c.id,drop,groups:groups.map(g=>({commits:g.commits,message:g.message}))})
+  }catch(e){toast(e.message,10000)}};
+  bar(false);$('crumb').textContent=rname()+' · interactive rebase';main.scrollTop=0;draw()}
+// ---- branches ----
+async function branches(){
+  bar(false);$('crumb').textContent=rname()+' · branches';main.innerHTML='<div class="empty">…</div>';
+  try{const rb=await repoBar();if(rb===null){main.innerHTML='<div class="empty">no git repository in this project</div>';return}
+    const key=R(),b=await api('branches?'+qs({path:key}));if(S.tab!=='branches'||R()!==key)return;
+    main.innerHTML=rb;bindRepo(branches);$('crumb').textContent=`${rname()} · ${b.current||'detached HEAD'}`;
+    main.append(el('div',{className:'tools'},el('button',{className:'p',textContent:'＋ New branch',onclick:()=>newBranch('',b.current||'HEAD')}),
+      el('button',{textContent:'Fetch remotes',onclick:()=>withRemote(async()=>{toast('Fetching…',90000);await put('fetch',{});toast('Fetched ✓',1800);branches()})})));
+    const sec=(t,l,remote)=>{main.append(el('div',{className:'row sec'},el('b',{textContent:`${t} (${l.length})`})));
+      if(!l.length)main.append(el('div',{className:'empty',textContent:'none'}));
+      for(const x of l){const has=remote&&b.local.some(y=>y.upstream===x.name);
+        main.append(el('div',{className:'row gr',onclick:()=>branchMenu(x,remote,b)},el('div',{className:'gt'},
+          el('div',{className:'gn',textContent:(x.current?'✓ ':'')+x.name+(has?' · has local branch':'')}),
+          el('div',{className:'gs',textContent:[x.upstream&&'→ '+x.upstream,x.track,x.hash,x.when,x.subject].filter(Boolean).join(' · ')}))))}};
+    sec('Local',b.local,false);sec('Remote',b.remote,true);
+  }catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
+function branchMenu(x,remote,b){
+  const r=remote&&b.remotes.filter(n=>x.name.startsWith(n+'/')).sort((p,q)=>q.length-p.length)[0];
+  const loc=remote&&(b.local.find(y=>y.upstream===x.name)||b.local.find(y=>r&&y.name===x.name.slice(r.length+1)));
+  const co=(name,rem)=>async()=>{const o=await api('checkout?'+qs({path:R(),name,remote:rem?'1':''}),{method:'PUT'});S.dir='';toast('Now on '+o.branch+' ✓',2500);refreshProj();branches()};
+  menu(x.name,[remote?(loc?!loc.current&&[`⎇ Check out local ${loc.name}`,co(loc.name)]:['⎇ Check out (creates a local tracking branch)',co(x.name,true)]):!x.current&&['⎇ Check out',co(x.name)],
+    ['🌿 New branch from here',()=>newBranch((remote?'refs/remotes/':'refs/heads/')+x.name,x.name)]])}
+async function newBranch(from,label){
+  const n=el('input',{placeholder:'branch name',autocapitalize:'off',spellcheck:false,className:'in'}),c=el('input',{type:'checkbox',checked:true});
+  const w=el('div',{},el('div',{className:'hint',textContent:'Starts at: '+label}),n,el('label',{className:'chk'},c,' check it out'));setTimeout(()=>n.focus());
+  while(await modal('New branch',w,'Create')){
+    try{await put('branch',{name:n.value,from,checkout:c.checked?'1':''});if(c.checked)S.dir='';toast('Created '+n.value.trim()+' ✓',2500);refreshProj();render();return}
+    catch(e){toast(e.message,6000)}}}
 const mark=p=>(p.changes?' ●'+p.changes:'')+(p.ahead?' ↑'+p.ahead:'')+(p.repos>1?' | '+({dirty:'●',unpushed:'↑',clean:'✓'}[p.state]||''):'');
 async function projList(){const ps=await api('projects'),sel=$('proj');
   sel.innerHTML=ps.map(p=>`<option value="${esc(p.name)}">${esc(p.name)}${mark(p)}</option>`).join('');return ps}
@@ -326,7 +462,7 @@ async function init(){
     tab('files')}catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}<br>Open the link with ?t=TOKEN once.</div>`}}
 $('proj').onchange=e=>{S.proj=e.target.value;localStorage.wproj=S.proj;S.dir='';S.repo='';S.file=null;tab(S.tab)};
 $('reload').onclick=()=>{S.file?openFile(S.file):render()};
-$('tFiles').onclick=()=>tab('files');$('tChanges').onclick=()=>tab('changes');$('tLog').onclick=()=>tab('log');
+$('tFiles').onclick=()=>tab('files');$('tChanges').onclick=()=>tab('changes');$('tLog').onclick=()=>tab('log');$('tBranches').onclick=()=>tab('branches');
 addEventListener('beforeunload',e=>{if(S.edit&&$('ta')&&$('ta').value!==S.orig){e.preventDefault()}});
 init();
 </script></body></html>
