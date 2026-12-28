@@ -83,7 +83,7 @@ $('fi').onchange=async e=>{const fl=[...e.target.files];e.target.value='';let n=
     toast(n+' file(s) uploaded ✓',2500)}catch(x){toast('Upload failed: '+x.message,6000)}
   if(S.tab==='files'&&!S.file)files()};
 function tab(t){S.tab=t;S.file=null;S.edit=false;for(const [k,id] of [['files','tFiles'],['changes','tChanges'],['log','tLog']])$(id).classList.toggle('on',k===t);render()}
-function render(){ if(!S.proj)return; ({files:files,changes:changes,log:log})[S.tab]() }
+function render(){ if(!S.proj)return; if(S.psel!==undefined)refreshProj(); ({files:files,changes:changes,log:log})[S.tab]() }
 function crumb(){const parts=S.dir?S.dir.split('/'):[];let h=`<a data-d="">${esc(S.proj)}</a>`,acc='';
   for(const p of parts){acc+=(acc?'/':'')+p;h+=` / <a data-d="${esc(acc)}">${esc(p)}</a>`}
   $('crumb').innerHTML=h;$('crumb').querySelectorAll('a').forEach(a=>a.onclick=()=>{S.file=null;S.dir=a.dataset.d;files()})}
@@ -159,7 +159,7 @@ const mkpre=t=>{const p=document.createElement('pre');p.textContent=t;return p};
 const R=()=>P(S.repo||'');
 async function repoBar(){S.repos=await api('repos?'+qs({path:P('')}));if(!S.repos.length)return null;
   if(!S.repos.some(r=>r.path===S.repo))S.repo=S.repos[0].path;
-  return S.repos.length>1?'<div class="tools"><select id="rsel">'+S.repos.map(r=>`<option value="${esc(r.path)}"${r.path===S.repo?' selected':''}>${esc(r.path||'. (project root)')} · ${esc(r.branch)}${r.changes?' ●'+r.changes:''}</option>`).join('')+'</select></div>':''}
+  return S.repos.length>1?'<div class="tools"><select id="rsel">'+S.repos.map(r=>`<option value="${esc(r.path)}"${r.path===S.repo?' selected':''}>${esc(r.path||'. (project root)')} · ${esc(r.branch)}${mark(r)}</option>`).join('')+'</select></div>':''}
 function bindRepo(f){const s=$('rsel');if(s)s.onchange=e=>{S.repo=e.target.value;f()}}
 const rname=()=>S.proj+(S.repo?'/'+S.repo:'');
 const put=(p,o,body)=>api(p+'?'+qs({path:R(),...o}),{method:'PUT',body});
@@ -203,6 +203,7 @@ async function withRemote(fn){
   catch(e){toast(e.message==='no remote'?'Still no remote':e.message,10000)}}
 const doPull=()=>withRemote(pullGo),doPush=()=>withRemote(pushGo);
 async function changes(){
+  refreshProj();
   bar(false);$('crumb').textContent=S.proj+' · working tree';main.innerHTML='<div class="empty">…</div>';
   try{const rb=await repoBar();if(rb===null){main.innerHTML='<div class="empty">no git repository in this project</div>';$('crumb').textContent=S.proj;return}
     const s=await api('status?'+qs({path:R()}));S.status=s;
@@ -257,10 +258,14 @@ async function log(){
       r.onclick=async()=>{try{const d=await api('show?'+qs({path:R(),hash:c.hash}));main.innerHTML=diffHTML(d.diff);bar(true,c.hash+' '+c.subject);setEdit(false,true);$('bBack').onclick=()=>{bar(false);log()}}catch(e){toast(e.message)}};
       main.append(r)}
   }catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}</div>`}}
+const mark=p=>(p.changes?' ●'+p.changes:'')+(p.ahead?' ↑'+p.ahead:'')+(p.repos>1?' | '+({dirty:'●',unpushed:'↑',clean:'✓'}[p.state]||''):'');
+async function projList(){const ps=await api('projects'),sel=$('proj');
+  sel.innerHTML=ps.map(p=>`<option value="${esc(p.name)}">${esc(p.name)}${mark(p)}</option>`).join('');return ps}
+async function refreshProj(){try{await projList();$('proj').value=S.proj}catch{}}
 async function init(){
-  try{const ps=await api('projects');const sel=$('proj');
-    sel.innerHTML=ps.map(p=>`<option value="${esc(p.name)}">${esc(p.name)}${p.changes?' ●'+p.changes:''}</option>`).join('');
+  try{const ps=await projList();const sel=$('proj');
     S.proj=localStorage.wproj&&ps.some(p=>p.name===localStorage.wproj)?localStorage.wproj:ps[0]?.name||'';sel.value=S.proj;
+    S.psel=1;
     tab('files')}catch(e){main.innerHTML=`<div class="empty">${esc(e.message)}<br>Open the link with ?t=TOKEN once.</div>`}}
 $('proj').onchange=e=>{S.proj=e.target.value;localStorage.wproj=S.proj;S.dir='';S.repo='';S.file=null;tab(S.tab)};
 $('reload').onclick=()=>{S.file?openFile(S.file):render()};

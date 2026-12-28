@@ -63,6 +63,41 @@ def remotes(repo):
     return d
 
 
+def ahead(repo):
+    """Commits not pushed yet: vs upstream if set, else not on any remote. all commits if the repo has no remote."""
+    code, out, _ = git(repo, "rev-list", "--count", "@{u}..HEAD")
+    if code != 0:
+        if not remotes(repo):  # no remote at all: everything is unpushed
+            code, out, _ = git(repo, "rev-list", "--count", "HEAD")
+        else:
+            code, out, _ = git(repo, "rev-list", "--count", "HEAD", "--not", "--remotes")
+    return int(out.strip() or 0) if code == 0 else 0
+
+
+def find_repos(base):
+    """Git repos under base (base itself plus nested repos / submodules)."""
+    found, seen = [], 0
+
+    def scan(d, depth):
+        nonlocal seen
+        seen += 1
+        if (d / ".git").exists():
+            found.append(d)
+        if depth >= 5 or seen > 4000:
+            return
+        try:
+            kids = sorted(d.iterdir())
+        except OSError:
+            return
+        for e in kids:
+            if e.name in HIDDEN or e.name.startswith(".") or e.is_symlink() or not e.is_dir():
+                continue
+            scan(e, depth + 1)
+
+    scan(base, 0)
+    return found
+
+
 def branch_of(repo):
     return git(repo, "rev-parse", "--abbrev-ref", "HEAD")[1].strip()
 
@@ -302,10 +337,23 @@ class H(BaseHTTPRequestHandler):
         out = []
         for d in sorted(ROOT.iterdir()):
             if d.is_dir() and not d.name.startswith("."):
-                n = 0
+                n = up = 0
                 if (d / ".git").exists():
                     n = len([l for l in git(d, "status", "--porcelain")[1].splitlines() if l])
-                out.append({"name": d.name, "git": (d / ".git").exists(), "changes": n})
+                    up = ahead(d)
+                repos = find_repos(d)
+                # summary over the project and all nested repos, most important first: dirty > unpushed > clean
+                state = "none"
+                if repos:
+                    state = "clean"
+                    for r in repos:
+                        c, a = (n, up) if r == d else (len([l for l in git(r, "status", "--porcelain")[1].splitlines() if l]), ahead(r))
+                        if c:
+                            state = "dirty"
+                            break
+                        if a:
+                            state = "unpushed"
+                out.append({"name": d.name, "git": (d / ".git").exists(), "changes": n, "ahead": up, "repos": len(repos), "state": state})
         return out
 
     def api_get_tree(self, q):
@@ -405,30 +453,11 @@ class H(BaseHTTPRequestHandler):
     def api_get_repos(self, q):
         """The project's git repos: the project itself plus nested repos / submodules (path relative to project)."""
         base = safe(q.get("path"))
-        found, seen = [], 0
-
-        def scan(d, depth):
-            nonlocal seen
-            seen += 1
-            if (d / ".git").exists():
-                found.append(d)
-            if depth >= 5 or seen > 4000:
-                return
-            try:
-                kids = sorted(d.iterdir())
-            except OSError:
-                return
-            for e in kids:
-                if e.name in HIDDEN or e.name.startswith(".") or e.is_symlink() or not e.is_dir():
-                    continue
-                scan(e, depth + 1)
-
-        scan(base, 0)
         out = []
-        for r in found:
+        for r in find_repos(base):
             _, br, _ = git(r, "rev-parse", "--abbrev-ref", "HEAD")
             n = len([l for l in git(r, "status", "--porcelain")[1].splitlines() if l])
-            out.append({"path": str(r.relative_to(base)) if r != base else "", "branch": br.strip(), "changes": n})
+            out.append({"path": str(r.relative_to(base)) if r != base else "", "branch": br.strip(), "changes": n, "ahead": ahead(r)})
         return out
 
     def api_get_outgoing(self, q):
