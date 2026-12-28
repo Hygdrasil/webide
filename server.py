@@ -4,7 +4,7 @@
 Stdlib only, binds 127.0.0.1. Auth: WEBIDE_TOKEN (open /?t=TOKEN once, a cookie is set).
 All URLs in the UI are relative, so it works behind a /webide/ proxy prefix.
 """
-import hmac, json, mimetypes, os, re, shutil, subprocess, tempfile, zipfile
+import hmac, json, mimetypes, os, re, shutil, subprocess, sys, tempfile, threading, time, zipfile
 from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
@@ -20,6 +20,47 @@ MAX_FILE = 2 * 1024 * 1024
 MAX_UPLOAD = 500 * 1024 * 1024
 HIDDEN = {".git", "node_modules", "target", "__pycache__", ".pytest_cache", ".direnv"}
 GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+
+
+SELF = Path(__file__).resolve()
+active, active_lock = 0, threading.Lock()  # requests being handled; a restart waits for them
+
+
+def self_mtime():
+    try:
+        return SELF.stat().st_mtime_ns
+    except OSError:  # briefly missing while being replaced
+        return None
+
+
+def wait_idle():
+    while active:
+        time.sleep(0.1)
+
+
+def watch_self(server, started):
+    """Stop the server once server.py has changed, is fully written and compiles; main then re-executes it."""
+    seen = started
+    while True:
+        time.sleep(1)
+        now = self_mtime()
+        if now is None or now == started:
+            continue
+        if now != seen:  # just changed: look again next round, it may still be being written
+            seen, checked = now, False
+            continue
+        if checked:
+            continue
+        checked = True
+        try:
+            compile(SELF.read_bytes(), str(SELF), "exec")
+        except (OSError, SyntaxError, ValueError) as e:
+            print(f"server.py changed but is not valid, keeping the old version: {e}", file=sys.stderr, flush=True)
+            continue
+        wait_idle()
+        print("server.py changed, restarting", file=sys.stderr, flush=True)
+        server.shutdown()
+        return
 
 
 class Bad(Exception):
@@ -200,11 +241,21 @@ class H(BaseHTTPRequestHandler):
         except subprocess.TimeoutExpired:
             self._send(504, {"error": "git timed out"})
 
+    def _tracked(self, method):
+        global active
+        with active_lock:
+            active += 1
+        try:
+            self._handle(method)
+        finally:
+            with active_lock:
+                active -= 1
+
     def do_GET(self):
-        self._handle("GET")
+        self._tracked("GET")
 
     def do_PUT(self):
-        self._handle("PUT")
+        self._tracked("PUT")
 
     def _download(self, q):
         p = safe(q.get("path"))
@@ -574,4 +625,9 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if HOST not in ("127.0.0.1", "::1", "localhost"):
         raise SystemExit("refusing to bind to non-loopback address")
-    ThreadingHTTPServer((HOST, PORT), H).serve_forever()
+    mtime = self_mtime()
+    srv = ThreadingHTTPServer((HOST, PORT), H)
+    threading.Thread(target=watch_self, args=(srv, mtime), daemon=True).start()
+    srv.serve_forever()
+    wait_idle()  # requests accepted just before the shutdown
+    os.execv(sys.executable, [sys.executable, str(SELF), *sys.argv[1:]])
