@@ -5,7 +5,7 @@
 <title>webide</title>
 <link rel="stylesheet" href="static/hljs.css">
 <style>
-:root{--bg:#0d1117;--fg:#e6edf3;--mut:#8b949e;--bd:#30363d;--card:#161b22;--acc:#2f81f7;--add:#1f6f3a55;--del:#a1282855}
+:root{--bg:#0d1117;--fg:#e6edf3;--mut:#8b949e;--bd:#30363d;--card:#161b22;--acc:#2f81f7;--add:#1f6f3a55;--del:#a1282855;--addw:#2ea04380;--delw:#f8514980}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif}
 body{display:flex;flex-direction:column;padding-bottom:env(safe-area-inset-bottom)}
@@ -29,6 +29,8 @@ pre code.hljs{padding:0;background:none}
 .ln span.l::before{counter-increment:l;content:counter(l);display:inline-block;width:3.2em;margin-right:.8em;text-align:right;color:var(--mut);user-select:none}
 textarea{width:100%;height:100%;border:0;outline:0;resize:none;background:var(--bg);color:var(--fg);padding:.75rem;font:14px/1.45 ui-monospace,Menlo,monospace;tab-size:4;white-space:pre;overflow:auto}
 .d{display:block;white-space:pre}.d.a{background:var(--add)}.d.r{background:var(--del)}.d.h{color:var(--acc);background:#2f81f71a}.d.m{color:var(--mut)}
+.d.w{background:none}.d.a mark,.d.a i{background:var(--addw)}.d.r mark,.d.r i{background:var(--delw)}.d mark{color:inherit;border-radius:2px}.d i{font-style:normal}.d mark.nl{font-style:italic;margin-left:.15em;padding:0 .2em;user-select:none;-webkit-user-select:none}
+.d.lg{white-space:pre-wrap;overflow-wrap:anywhere}.fo>span{display:none}.fo b{color:var(--acc);background:#2f81f71a;border-radius:4px;padding:.1rem .4rem;font-weight:400;cursor:pointer;white-space:nowrap}
 #bar{display:flex;gap:.5rem;padding:.5rem;border-top:1px solid var(--bd);background:var(--card);align-items:center}
 #bar .t{flex:1;min-width:0;color:var(--mut);font-size:.85rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #msg{position:fixed;left:.5rem;right:.5rem;bottom:4.5rem;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:.7rem;display:none}
@@ -49,7 +51,7 @@ textarea{width:100%;height:100%;border:0;outline:0;resize:none;background:var(--
 .tools button{flex:1;white-space:nowrap;padding:.55rem .3rem;font-size:.9rem}
 .tools select{flex:1;min-width:0;font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:.55rem;min-height:44px}
 .empty{padding:2rem;text-align:center;color:var(--mut)}
-@media (prefers-color-scheme:light){:root{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bd:#d0d7de;--card:#f6f8fa;--add:#aceebb88;--del:#ffcecb88}}
+@media (prefers-color-scheme:light){:root{--bg:#fff;--fg:#1f2328;--mut:#656d76;--bd:#d0d7de;--card:#f6f8fa;--add:#aceebb88;--del:#ffcecb88;--addw:#8ee6a3;--delw:#ffb3ae}}
 </style></head><body>
 <header><select id="proj" aria-label="project"></select><button id="reload" title="reload">⟳</button></header>
 <nav><button id="tFiles" class="on">Files</button><button id="tChanges">Changes</button><button id="tLog">History</button></nav>
@@ -148,8 +150,63 @@ $('bSave').onclick=async()=>{const v=$('ta').value;
   try{const r=await api('file?'+qs({path:P(S.file),mtime:S.mtime}),{method:'PUT',body:v});
     S.mtime=r.mtime;S.orig=v;toast('Saved ✓',1500);showView(v);setEdit(false)}catch(e){toast(e.message,6000)}};
 const dcls=l=>l.startsWith('@@')?'h':l.startsWith('+++')||l.startsWith('---')||l.startsWith('diff ')||l.startsWith('index ')?'m':l[0]==='+'?'a':l[0]==='-'?'r':'';
-const diffLines=ls=>'<pre>'+ls.map(l=>`<span class="d ${dcls(l)}">${esc(l)||' '}</span>`).join('')+'</pre>';
+// word-level diff: a changed line is paired with its old version and only the differing tokens are marked
+// very long words (base64, hashes) are compared per character
+const toks=s=>(s.match(/[\p{L}\p{N}_]+|[^]/gu)||[]).flatMap(t=>t.length>40?[...t]:t);
+function bag(t){const m=new Map();let n=0;for(const x of t)if(x.trim()){m.set(x,(m.get(x)||0)+x.length);n+=x.length}return{m,n}}
+function sim(a,b){if(!a.n&&!b.n)return .01;// blank lines match, but any real match wins
+  let c=0;for(const [k,v] of a.m)c+=Math.min(v,b.m.get(k)||0);
+  const d=2*c/(a.n+b.n||1);return d>=.3||(c>=3&&c/Math.min(a.n,b.n)>=.5)?d:0}// 0 = unrelated lines
+function pairLines(A,B){const n=A.length,m=B.length,a=A.map(bag),b=B.map(bag),out=[];
+  const size=x=>x.reduce((s,t)=>s+t.length,0);
+  if(size(A)*m+size(B)*n>2e7){for(let i=0;i<Math.min(n,m);i++)if(sim(a[i],b[i]))out.push([i,i]);return out}
+  const s=a.map(x=>b.map(y=>sim(x,y))),D=Array.from({length:n+1},()=>new Float64Array(m+1));
+  for(let i=n-1;i>=0;i--)for(let j=m-1;j>=0;j--)D[i][j]=Math.max(D[i+1][j],D[i][j+1],s[i][j]?s[i][j]+D[i+1][j+1]:0);
+  for(let i=0,j=0;i<n&&j<m;){if(s[i][j]&&D[i][j]===s[i][j]+D[i+1][j+1])out.push([i++,j++]);else if(D[i][j]===D[i+1][j])i++;else j++}
+  return out}
+// Myers diff for long lines; after CAP edits it commits the furthest path and restarts there, so time and memory stay bounded
+function myers(a,b,hit){const CAP=1000,o=CAP+1,ids=new Map(),id=t=>{let v=ids.get(t);if(v===undefined)ids.set(t,v=ids.size);return v};
+  a=Int32Array.from(a,id);b=Int32Array.from(b,id);
+  for(let x0=0,y0=0;x0<a.length&&y0<b.length;){const n=a.length-x0,m=b.length-y0,V=new Int32Array(2*CAP+3),tr=[];let bx=0,by=0,bd=0;
+    for(let d=0;d<=CAP&&bx+by<n+m;d++){tr.push(V.slice(o-d-1,o+d+2));
+      for(let k=-d;k<=d;k+=2){let x=k===-d||(k!==d&&V[o+k-1]<V[o+k+1])?V[o+k+1]:V[o+k-1]+1,y=x-k;
+        while(x<n&&y<m&&a[x0+x]===b[y0+y]){x++;y++}
+        V[o+k]=x;if(x<=n&&y<=m&&x+y>bx+by){bx=x;by=y;bd=d}}}
+    let x=bx,y=by;
+    for(let d=bd;d>=0;d--){const v=tr[d],k=x-y,c=d+1,q=k===-d||(k!==d&&v[c+k-1]<v[c+k+1])?k+1:k-1,px=d?v[c+q]:0,py=d?px-q:0;
+      while(x>px&&y>py)hit(x0+--x,y0+--y);x=px;y=py}
+    x0+=bx;y0+=by}}
+function wordDiff(a,b){// -> per token: changed?
+  const x=a.map(()=>true),y=b.map(()=>true);let p=0,n=a.length,m=b.length;
+  while(p<n&&p<m&&a[p]===b[p])x[p]=y[p++]=false;
+  while(n>p&&m>p&&a[n-1]===b[m-1])x[--n]=y[--m]=false;
+  const N=n-p,M=m-p;if(!N||!M)return[x,y];
+  if(N*M>1e6){myers(a.slice(p,n),b.slice(p,m),(i,j)=>{x[p+i]=y[p+j]=false});return[x,y]}
+  const D=Array.from({length:N+1},()=>new Uint32Array(M+1));// weighted so whole words win over blanks
+  const w=t=>t.trim()?1+2*t.length:1;
+  for(let i=N-1;i>=0;i--)for(let j=M-1;j>=0;j--)D[i][j]=a[p+i]===b[p+j]?w(a[p+i])+D[i+1][j+1]:Math.max(D[i+1][j],D[i][j+1]);
+  for(let i=0,j=0;i<N&&j<M;){if(a[p+i]===b[p+j]){x[p+i++]=y[p+j++]=false}else if(D[i+1][j]>=D[i][j+1])i++;else j++}
+  return[x,y]}
+// long lines wrap, and long unchanged stretches are folded (tap to expand) so the change is in view
+function fold(s,first,last){const c=[...s],l=first?0:40,e=last?0:40;if(c.length<l+e+60)return esc(s);
+  const n=c.length-l-e;return esc(c.slice(0,l).join(''))+`<span class="fo"><b>⋯ ${n} ⋯</b><span>${esc(c.slice(l,l+n).join(''))}</span></span>`+esc(c.slice(l+n).join(''))}
+function markLine(sign,t,ch,long,eol){let h='',i=0;while(i<t.length){let j=i;while(j<t.length&&ch[j]===ch[i])j++;
+    const s=t.slice(i,j).join('');h+=ch[i]?`<mark>${esc(s)}</mark>`:long?fold(s,i===0,j===t.length):esc(s);i=j}
+  return `<span class="d w${long?' lg':''} ${sign==='+'?'a':'r'}"><i>${sign}</i>${h}${eol?`<mark class="nl">${eol}</mark>`:''}</span>`}
+function diffLines(ls){const out=ls.map(l=>`<span class="d ${dcls(l)}">${esc(l)||' '}</span>`),c=ls.map(dcls);
+  for(let i=0;i<ls.length;){if(c[i]!=='r'){i++;continue}
+    const R=[],A=[];while(c[i]==='r')R.push(i++);if(ls[i]?.[0]==='\\')i++;while(c[i]==='a')A.push(i++);
+    if(!A.length)continue;
+    const body=k=>toks(ls[k].slice(1).replace(/\r$/,'')),tr=R.map(body),ta=A.map(body);
+    const eol=k=>(ls[k].endsWith('\r')?'\\r':'')+(ls[k+1]?.[0]==='\\'?'':'\\n');// visible form of the line ending
+    for(const [r,a] of pairLines(tr,ta)){const [x,y]=wordDiff(tr[r],ta[a]);
+      const er=eol(R[r]),ea=eol(A[a]),ne=er!==ea;// shown only when it changed
+      if(!ne&&!x.includes(true)&&!y.includes(true))continue;
+      const lg=Math.max(ls[R[r]].length,ls[A[a]].length)>300;
+      out[R[r]]=markLine('-',tr[r],x,lg,ne&&er);out[A[a]]=markLine('+',ta[a],y,lg,ne&&ea)}}
+  return '<pre>'+out.join('')+'</pre>'}
 function diffHTML(t){if(!t.trim())return '<div class="empty">no differences</div>';return diffLines(t.split('\n'))}
+main.addEventListener('click',e=>{const f=e.target.closest('.fo');if(f&&e.target.tagName==='B')f.replaceWith(f.lastChild.textContent)});
 function modal(title,body,ok){return new Promise(res=>{const m=document.createElement('div');m.className='modal';
   m.innerHTML=`<div><b>${esc(title)}</b><div class="mb"></div><div class="tools" style="padding:0;border:0"><button class="c">Cancel</button><button class="p k">${esc(ok)}</button></div></div>`;
   m.querySelector('.mb').append(body);document.body.append(m);
