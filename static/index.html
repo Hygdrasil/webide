@@ -522,7 +522,17 @@ function branchMenu(x,remote,b){
   const loc=remote&&(b.local.find(y=>y.upstream===x.name)||b.local.find(y=>r&&y.name===x.name.slice(r.length+1)));
   const co=(name,rem)=>async()=>{const o=await api('checkout?'+qs({path:R(),name,remote:rem?'1':''}),{method:'PUT'});S.dir='';toast('Now on '+o.branch+' ✓',2500);refreshProj();branches()};
   menu(x.name,[remote?(loc?!loc.current&&[`⎇ Check out local ${loc.name}`,co(loc.name)]:['⎇ Check out (creates a local tracking branch)',co(x.name,true)]):!x.current&&['⎇ Check out',co(x.name)],
-    ['🌿 New branch from here',()=>newBranch((remote?'refs/remotes/':'refs/heads/')+x.name,x.name)]])}
+    ['🌿 New branch from here',()=>newBranch((remote?'refs/remotes/':'refs/heads/')+x.name,x.name)],
+    !x.current&&[remote?'🗑 Delete on the remote':'🗑 Delete',()=>delBranch(x.name,remote)]])}
+async function delBranch(name,remote){const o={name,remote:remote?'1':''};
+  if(remote)toast('Checking remote…',90000);const p=await put('branch_delete',o);$('msg').style.display='none';
+  const w=el('div',{});
+  if(remote)w.append(el('div',{className:'warn',textContent:'⚠ This deletes the branch on the remote, for everyone who uses it. Local branches stay.'}));
+  if(p.lost.length)w.append(el('div',{className:'warn bad',textContent:`‼ ${p.lost.length} commit(s) are in no other branch or tag and would be LOST:`}),
+    mkpre(p.lost.slice(0,50).map(c=>`${c.hash} ${c.subject} (${c.author})`).join('\n')+(p.lost.length>50?`\n… and ${p.lost.length-50} more`:'')));
+  else w.append(el('div',{className:'hint',textContent:'All its commits are also in another branch or tag, so no work is lost.'}));
+  if(!await modal(`Delete ${name}?`,w,'Delete',true))return;
+  toast('Deleting…',90000);await put('branch_delete',{...o,expect:p.hash});toast(`Deleted ${name} (was at ${p.hash.slice(0,9)})`,6000);refreshProj();branches()}
 async function newBranch(from,label){
   const n=el('input',{placeholder:'branch name',autocapitalize:'off',spellcheck:false,className:'in'}),c=el('input',{type:'checkbox',checked:true});
   const w=el('div',{},el('div',{className:'hint',textContent:'Starts at: '+label}),n,el('label',{className:'chk'},c,' check it out'));setTimeout(()=>n.focus());

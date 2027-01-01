@@ -1185,6 +1185,49 @@ class H(BaseHTTPRequestHandler):
             raise Bad(409, err.strip() or "could not create branch")
         return {"ok": True}
 
+    def api_put_branch_delete(self, q):
+        """Delete a local branch, or with remote=1 one on the remote. Without `expect` (the hash the user was shown)
+        nothing is deleted; the reply says which commits no other branch or tag contains."""
+        repo, name = repo_of(q.get("path")), q.get("name", "")
+        far = q.get("remote") == "1"
+        full = ("refs/remotes/" if far else "refs/heads/") + name
+        if not name or git(repo, "show-ref", "--verify", "-q", full)[0]:
+            raise Bad(404, "branch not found")
+        if not far and git(repo, "symbolic-ref", "-q", "HEAD")[1].strip() == full:
+            raise Bad(409, "this branch is checked out; check out another one first")
+        rem = max((r for r in remotes(repo) if name.startswith(r + "/")), key=len, default=None) if far else None
+        if far and not rem:
+            raise Bad(400, "unknown remote")
+        with rewrite_lock:
+            if "expect" not in q:
+                if far:  # judge by what is on the remote right now
+                    code, out, err = git(repo, "fetch", "-q", rem, timeout=90)
+                    if code:
+                        raise Bad(500, (err + out).strip() or "fetch failed")
+                skip = [f"--exclude={full}"] + ([f"--exclude=refs/remotes/{rem}/HEAD"] if far else [])
+                return {"hash": rev(repo, full), "lost": short_log(repo, full, "--not", *skip, "--all")}
+            expect = full_hash(q["expect"])
+            if rev(repo, full) != expect:
+                raise Bad(409, "the branch changed in the meantime; nothing was deleted, try again")
+            if not far:
+                code, out, err = git(repo, "branch", "-D", "--", name)
+                if code:
+                    raise Bad(409, (err + out).strip() or "could not delete branch")
+                return {"ok": True}
+            dst = "refs/heads/" + name[len(rem) + 1:]
+            code, out, err = git(repo, "ls-remote", rem, dst, timeout=60)
+            if code:
+                raise Bad(500, (err + out).strip() or "remote not reachable")
+            if not any(l.split("\t")[-1] == dst for l in out.splitlines()):  # already gone there, only our copy is left
+                code, out, err = git(repo, "branch", "-D", "-r", "--", name)
+            else:
+                code, out, err = git(repo, "push", f"--force-with-lease={dst}:{expect}", rem, ":" + dst, timeout=90)
+            if code and "stale info" in err:
+                raise Bad(409, "the remote branch changed in the meantime; nothing was deleted, try again")
+            if code:
+                raise Bad(500, (err + out).strip() or "could not delete branch")
+        return {"ok": True}
+
     def _not_busy(self, repo):
         op = busy(repo)
         if op:
